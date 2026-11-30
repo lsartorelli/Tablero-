@@ -104,5 +104,11 @@
     "compra": 61.0,
     "reservas": 48698.0,
     "riesgo": 959.0
+  },
+  {
+    "fecha": "2026-11-30",
+    "compra": 112.0,
+    "reservas": 47436.0,
+    "riesgo": 985.0
   }
 ]
