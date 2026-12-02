@@ -662,6 +662,7 @@ def semaforo(hoy, infl_mensual, extra=None, manual=None):
             serie_ds["152.1_TL_SIN_EST_2009_M_13"] = sp
     except Exception:
         pass
+    completar_con_indec(serie_ds)  # comercio exterior y demás series con Excel del INDEC más nuevo
     nombre_id = {x[1]: x[3] for x in SEMAFORO if x[2] == "ds"}
     for nom, meses in (manual or {}).items():  # datos cargados a mano en config.json ("semaforo_manual")
         sid = nombre_id.get(nom)
@@ -1087,7 +1088,7 @@ def desestacionalizar(serie, periodo=12):
 def series_ds(ids, desde=None):
     j = get_json(SERIES_URL.format(ids=",".join(ids)) + (f"&start_date={desde}" if desde else ""))
     cols = {m.get("field", {}).get("id"): i for i, m in enumerate(j["meta"])}
-    return {i: {r[0][:7]: r[cols[i]] for r in j["data"] if r[cols[i]] is not None} for i in ids}
+    return completar_con_indec({i: {r[0][:7]: r[cols[i]] for r in j["data"] if r[cols[i]] is not None} for i in ids})
 
 
 def indicadores_extra():
@@ -1198,15 +1199,54 @@ def _xls_mensual(contenido, hoja, fila_titulos, columnas):
     sh = sh.sheet_by_name(hoja) if hoja else sh.sheet_by_index(0)
     out, anio = {c: {} for c in columnas}, None
     for r in range(fila_titulos + 1, sh.nrows):
-        a, m = sh.cell_value(r, 0), str(sh.cell_value(r, 1)).strip()
+        a, m = sh.cell_value(r, 0), str(sh.cell_value(r, 1)).strip().rstrip("*").strip()
         if isinstance(a, float) and a:
             anio = int(a)
+        elif isinstance(a, str) and a.strip().rstrip("*").strip().isdigit():  # "2026*" (dato provisorio)
+            anio = int(a.strip().rstrip("*").strip())
         if anio and m in _MESES_ES:
             for c in columnas:
                 v = sh.cell_value(r, c)
                 if isinstance(v, float):
                     out[c][f"{anio}-{_MESES_ES[m]:02d}"] = v
     return out, sh
+
+
+ICA_URL = "https://www.indec.gob.ar/ftp/cuadros/economia/balanmensual.xls"
+_SECTOR_ID_LETRA = {"11.3_ISOM_2004_M_39": "A", "11.3_VIPAA_2004_M_5": "B", "11.3_ISD_2004_M_26": "C", "11.3_VMASD_2004_M_23": "D",
+                    "11.3_ITC_2004_M_21": "E", "11.3_VMATC_2004_M_12": "F", "11.3_AGCS_2004_M_41": "G", "11.3_P_2004_M_20": "H",
+                    "11.3_EMC_2004_M_25": "I", "11.3_IM_2004_M_25": "J", "11.3_SEGA_2004_M_48": "K", "11.3_C_2004_M_60": "L",
+                    "11.3_CMMR_2004_M_10": "M", "11.3_HR_2004_M_24": "N"}
+
+
+def indec_reciente(sid):
+    """Misma serie que datos.gob.ar pero desde el Excel del INDEC, que se publica antes (o {} si no aplica)."""
+    try:
+        if sid == "143.3_NO_PR_2004_A_31":
+            if "tot" not in EMAE_CACHE:
+                EMAE_CACHE["tot"], _ = _xls_mensual(get_bytes(EMAE_TOT_URL), None, 2, [2, 4])
+            return EMAE_CACHE["tot"][4]
+        if sid in ("75.3_IETG_0_M_31", "76.3_ITG_0_M_17"):
+            if "ica" not in EMAE_CACHE:
+                EMAE_CACHE["ica"], _ = _xls_mensual(get_bytes(ICA_URL), None, 4, [2, 7])
+            return EMAE_CACHE["ica"][2 if sid.startswith("75") else 7]
+        if sid in _SECTOR_ID_LETRA:
+            return emae_por_letra().get(_SECTOR_ID_LETRA[sid], {})
+    except Exception:
+        pass
+    return {}
+
+
+def completar_con_indec(series):
+    """Agrega a cada serie {mes: valor} los meses más nuevos que ya están en el Excel del INDEC."""
+    for sid, ser in series.items():
+        nuevo = indec_reciente(sid)
+        if nuevo and ser:
+            ult = max(ser)
+            for k, v in nuevo.items():
+                if k > ult:
+                    ser[k] = v
+    return series
 
 
 def emae_por_letra():
@@ -2229,10 +2269,11 @@ def main():
     try:  # Balance comercial (INDEC) y EMAE desestacionalizado
         jc = get_json(SERIES_URL.format(ids="75.3_IETG_0_M_31,76.3_ITG_0_M_17,143.3_NO_PR_2004_A_31") + "&start_date=2010-01-01")
         cc = {m.get("field", {}).get("id"): i for i, m in enumerate(jc["meta"])}
-        historicos["comercio"] = [[r[0][:7], r[cc["75.3_IETG_0_M_31"]], r[cc["76.3_ITG_0_M_17"]]] for r in jc["data"]
-                                  if r[0] >= "2023-01" and r[cc["75.3_IETG_0_M_31"]] is not None]
-        historicos["emae"] = [[r[0][:7], round(r[cc["143.3_NO_PR_2004_A_31"]], 2)] for r in jc["data"]
-                              if r[0] >= "2010-10" and r[cc["143.3_NO_PR_2004_A_31"]] is not None]
+        sx = completar_con_indec({k: {r[0][:7]: r[cc[k]] for r in jc["data"] if r[cc[k]] is not None}
+                                  for k in ("75.3_IETG_0_M_31", "76.3_ITG_0_M_17", "143.3_NO_PR_2004_A_31")})
+        ex, im, em = sx["75.3_IETG_0_M_31"], sx["76.3_ITG_0_M_17"], sx["143.3_NO_PR_2004_A_31"]
+        historicos["comercio"] = [[k, ex[k], im.get(k)] for k in sorted(ex) if k >= "2023-01"]
+        historicos["emae"] = [[k, round(em[k], 2)] for k in sorted(em) if k >= "2010-10"]
     except Exception as e:
         aviso(f"no se pudo traer comercio exterior o EMAE ({e})")
     try:  # Oro del BCRA: tenencia (millones de onzas, config.json) por el precio diario del oro
