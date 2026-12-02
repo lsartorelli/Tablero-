@@ -1459,7 +1459,11 @@ def precio_activo(a, bonos_cache, ccl):
     if f == "merval_usd":
         _d, nuevo = merval_datos(dt.date.today())
         merv = nuevo[max(nuevo)] if nuevo else _d[max(_d)] / MERVAL_FACTOR  # MSCI Merval
-        return merv / ccl * float(a.get("escala", 1)) if ccl else None
+        # la "escala" era para el S&P Merval viejo (0,03144); con el MSCI Merval ya no hace falta y se ignora
+        esc = float(a.get("escala", 1))
+        if abs(esc - 0.03144) < 0.001:
+            esc = 1.0
+        return merv / ccl * esc if ccl else None
     return None
 
 # Cierres informados por el BCRA que la API todavía no publicaba al armar el script.
