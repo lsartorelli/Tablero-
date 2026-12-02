@@ -1124,6 +1124,98 @@ SECTORES_EMPLEO = [
     ("Enseñanza", "11.3_CMMR_2004_M_10", "324.1_M_ENSENIANZAJO__27"), ("Salud", "11.3_HR_2004_M_24", "324.1_N_SERVICIOAJO__42")]
 
 
+EMAE_ACT_URL = "https://www.indec.gob.ar/ftp/cuadros/economia/sh_emae_actividad_base2004.xls"
+EMAE_TOT_URL = "https://www.indec.gob.ar/ftp/cuadros/economia/sh_emae_mensual_base2004.xls"
+# Sectores del EMAE (letra, nombre, peso en el valor agregado de 2004, año base del EMAE; INDEC)
+EMAE_SECTORES = [("A", "Agro", 9.6), ("B", "Pesca", 0.4), ("C", "Minería", 5.9), ("D", "Industria", 22.4),
+                 ("E", "Electricidad, gas y agua", 2.1), ("F", "Construcción", 3.6), ("G", "Comercio", 14.7),
+                 ("H", "Hoteles y restaurantes", 1.7), ("I", "Transporte y comunicaciones", 7.3),
+                 ("J", "Intermediación financiera", 3.7), ("K", "Inmobiliarias y empresariales", 13.0),
+                 ("L", "Administración pública", 5.3), ("M", "Enseñanza", 4.2), ("N", "Salud", 3.2), ("O", "Otros servicios", 3.0)]
+_MESES_ES = {m: i + 1 for i, m in enumerate(["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto",
+                                               "Septiembre", "Octubre", "Noviembre", "Diciembre"])}
+EMAE_CACHE = {}
+
+
+def _xls_mensual(contenido, hoja, fila_titulos, columnas):
+    """Lee un Excel del INDEC con año en la col. A y mes en la B; devuelve {columna: {AAAA-MM: valor}}."""
+    import xlrd
+    sh = xlrd.open_workbook(file_contents=contenido)
+    sh = sh.sheet_by_name(hoja) if hoja else sh.sheet_by_index(0)
+    out, anio = {c: {} for c in columnas}, None
+    for r in range(fila_titulos + 1, sh.nrows):
+        a, m = sh.cell_value(r, 0), str(sh.cell_value(r, 1)).strip()
+        if isinstance(a, float) and a:
+            anio = int(a)
+        if anio and m in _MESES_ES:
+            for c in columnas:
+                v = sh.cell_value(r, c)
+                if isinstance(v, float):
+                    out[c][f"{anio}-{_MESES_ES[m]:02d}"] = v
+    return out, sh
+
+
+def emae_por_letra():
+    """Serie original de cada sector del EMAE (Excel del INDEC, sale antes que en datos.gob.ar)."""
+    if "act" not in EMAE_CACHE:
+        cont = get_bytes(EMAE_ACT_URL)
+        import xlrd
+        sh = xlrd.open_workbook(file_contents=cont).sheet_by_name("Tabla Letras")
+        cols = {str(sh.cell_value(2, c)).strip()[:1]: c for c in range(2, sh.ncols) if str(sh.cell_value(2, c)).strip()[1:4].strip(" -") == ""}
+        datos, _ = _xls_mensual(cont, "Tabla Letras", 2, list(cols.values()))
+        EMAE_CACHE["act"] = {l: datos[c] for l, c in cols.items()}
+    return EMAE_CACHE["act"]
+
+
+def desest_robusta(serie, desde="2016-01"):
+    """Ajuste estacional simple: factores por mes como promedio recortado de la razón a la media móvil centrada
+    de 12 meses, sin 2020-2021 (pandemia) y desde 2016. Aproxima el X-13 que usan el INDEC y las consultoras."""
+    ks = sorted(serie)
+    v = [serie[k] for k in ks]
+    rat = {}
+    for i in range(6, len(v) - 6):
+        if ks[i] < desde or "2020" <= ks[i][:4] <= "2021":
+            continue
+        mm = (sum(v[i - 6:i + 6]) + sum(v[i - 5:i + 7])) / 24
+        rat.setdefault(int(ks[i][5:]), []).append(v[i] / mm)
+    f = {}
+    for m, x in rat.items():
+        x = sorted(x)
+        x = x[1:-1] if len(x) > 4 else x
+        f[m] = sum(x) / len(x)
+    media = sum(f.values()) / len(f)
+    return {k: serie[k] / (f[int(k[5:])] / media) for k in ks}
+
+
+def monitor_sectorial():
+    """Por sector: variación interanual y acumulada (serie original), tendencia (promedio de las variaciones mensuales
+    desestacionalizadas de los últimos 6 meses) y estado: crecimiento (> +0,2 %), estancado o caída (< −0,2 %)."""
+    act = emae_por_letra()
+    tot, _ = _xls_mensual(get_bytes(EMAE_TOT_URL), None, 2, [2, 4])
+
+    def metricas(orig, sa):
+        u = max(orig)
+        ya = str(int(u[:4]) - 1)
+        ia = (orig[u] / orig[ya + u[4:]] - 1) * 100
+        ms = [k for k in orig if k[:4] == u[:4]]
+        ac = (sum(orig[k] for k in ms) / sum(orig[ya + k[4:]] for k in ms) - 1) * 100
+        ks = sorted(sa)[-7:]
+        tr = sum(sa[ks[i]] / sa[ks[i - 1]] - 1 for i in range(1, 7)) / 6 * 100
+        est = "crece" if tr > 0.2 else "cae" if tr < -0.2 else "estanca"
+        return u, round(ia, 1), round(ac, 1), round(tr, 2), est
+
+    filas = []
+    for l, nombre, peso in EMAE_SECTORES:
+        if l not in act:
+            continue
+        u, ia, ac, tr, est = metricas(act[l], desest_robusta(act[l]))
+        filas.append({"s": nombre, "peso": peso, "ia": ia, "ac": ac, "tr": tr, "est": est, "aprox": l in ("A", "B")})
+    u, ia, ac, tr, est = metricas(tot[2], tot[4])  # total: desestacionalizada oficial del INDEC
+    orden = {"crece": 0, "estanca": 1, "cae": 2}
+    filas.sort(key=lambda f: (orden[f["est"]], -f["peso"]))
+    return {"hasta": u, "filas": filas, "total": {"ia": ia, "ac": ac, "tr": tr, "est": est}}
+
+
 def sectores_empleo(hoy):
     """Crecimiento acumulado del año por sector (EMAE) y puestos de trabajo de cada sector (INDEC, cuenta de generación del ingreso)."""
     desde_a, desde_e = f"{hoy.year - 1}-01-01", f"{hoy.year - 2}-01-01"
@@ -1131,6 +1223,13 @@ def sectores_empleo(hoy):
     for lote in (SECTORES_EMPLEO[:7], SECTORES_EMPLEO[7:]):
         act.update(series_ds([x[1] for x in lote], desde_a))
         emp.update(series_ds([x[2] for x in lote], desde_e))
+    try:  # el Excel del INDEC tiene el último mes antes que datos.gob.ar
+        xl = emae_por_letra()
+        for (n, ia_, ie_), l in zip(SECTORES_EMPLEO, "ABCDEFGHIJKLMN"):
+            if l in xl and max(xl[l]) > max(act.get(ia_, {"0": 0})):
+                act[ia_] = xl[l]
+    except Exception:
+        pass
     ult = min(max(act[x[1]]) for x in SECTORES_EMPLEO)
     if ult[:4] != str(hoy.year):  # a principios de año: se compara el año anterior completo
         ult = f"{hoy.year - 1}-12"
@@ -2227,6 +2326,12 @@ def main():
     except Exception as e:
         aviso(f"no se pudieron armar las ventas en comercios ({e})")
     try:
+        historicos["monitor"] = monitor_sectorial()
+    except ImportError:
+        aviso("para el monitor sectorial instalá xlrd: pip install xlrd")
+    except Exception as e:
+        aviso(f"no se pudo armar el monitor sectorial del EMAE ({e})")
+    try:
         historicos["sec_empleo"] = sectores_empleo(hoy)
     except Exception as e:
         aviso(f"no se pudo armar crecimiento por sector y empleo ({e})")
@@ -2577,6 +2682,10 @@ tbody tr:nth-child(even) td{background:#0d0d0d}
 footer{color:#555;font-size:10.5px;margin-top:6px}
 select.nm{background:#000!important;color:var(--amb)!important;border:1px solid #444!important;border-radius:0!important;font:600 11px "IBM Plex Mono",monospace!important}
 [data-sec].oculto{display:none!important}
+table.mon td.c{text-align:center;font-weight:600;border-radius:3px}
+table.mon td.c span{display:inline-block;min-width:64px;padding:3px 6px;border-radius:3px}
+table.mon .tag{display:inline-block;padding:3px 10px;border-radius:12px;font-size:11px;font-weight:700;color:#000;white-space:nowrap}
+table.mon tr.tot td{border-top:2px solid #666;font-weight:700}
 .calc{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 10px 10px;padding:8px 10px;background:#0d0d0d;border:1px solid var(--line)}
 .calc label{color:var(--lbl);font-size:12px}
 .calc input{width:120px;background:#000;color:var(--amb);border:1px solid #444;font:600 14px "IBM Plex Mono",monospace;padding:4px 6px}
@@ -2732,6 +2841,13 @@ details.nota>p{margin:4px 0 2px!important;padding:0!important;color:#9a9a9a!impo
     <div class="gobs" id="encards"></div>
     <div class="chartbox" style="height:420px"><canvas id="c30" aria-label="Precio de la nafta en dólares y del petróleo Brent"></canvas></div>
     <p class="n" id="nene" style="margin:8px 0 0"></p>
+  </section>
+
+  <section data-sec="actividad" class="panel" id="pmon">
+    <div class="phead"><h2 id="pmont">Monitor sectorial del EMAE</h2></div>
+    <div class="gobs" id="pmonc"></div>
+    <div class="tablewrap"><table class="mkt mon" id="tmon"></table></div>
+    <p class="n" id="pmonn" style="margin:8px 0 0"></p>
   </section>
 
   <section data-sec="actividad" class="panel" id="psemp">
@@ -3943,6 +4059,27 @@ function sectorEmpleo(){
 }
 setTimeout(sectorEmpleo,0);
 
+// Monitor sectorial del EMAE
+function monitorSectorial(){
+  const M=(D.historicos||{}).monitor, panel=document.getElementById("pmon");
+  if(!M||!M.filas||!M.filas.length){panel.style.display="none";return;}
+  const MES=["ene","feb","mar","abr","may","jun","jul","ago","sep","oct","nov","dic"], mes=+M.hasta.slice(5), y=M.hasta.slice(0,4), ya=+y-1;
+  const ini=MES[(mes-6+12)%12];
+  const EST={crece:["EN CRECIMIENTO","#00d26a"],estanca:["ESTANCADO","#ffb000"],cae:["EN CAÍDA","#ff3b3b"]};
+  const celda=(v,esc,d=1)=>{const a=Math.min(Math.abs(v)/esc,1), c=v>0?`rgba(0,210,106,${.15+.65*a})`:v<0?`rgba(255,59,59,${.15+.65*a})`:"rgba(255,176,0,.25)";
+    return `<td class="c"><span style="background:${c}">${v>0?"+":""}${fmt(v,d)}%</span></td>`;};
+  const fila=f=>`<tr><td class="t">${f.s}${f.aprox?"*":""}</td><td class="pc">${fmt(f.peso,1)}%</td>${celda(f.ia,10)}${celda(f.ac,10)}${celda(f.tr,1,2)}<td style="text-align:center"><span class="tag" style="background:${EST[f.est][1]}">${EST[f.est][0]}</span></td></tr>`;
+  document.getElementById("tmon").innerHTML=`<thead><tr><th>Sector</th><th>Peso en el EMAE</th><th style="text-align:center">Interanual<br><small>${MES[mes-1]}-${y.slice(2)} vs ${MES[mes-1]}-${String(ya).slice(2)}</small></th><th style="text-align:center">Acum. ${y}<br><small>ene-${MES[mes-1]} vs ${ya}</small></th><th style="text-align:center">Tendencia<br><small>prom. últ. 6 meses</small></th><th style="text-align:center">Estado</th></tr></thead><tbody>`+
+    M.filas.map(fila).join("")+`<tr class="tot"><td class="t" style="color:#fff">EMAE total (INDEC)</td><td class="pc">100,0%</td>${celda(M.total.ia,10)}${celda(M.total.ac,10)}${celda(M.total.tr,1,2)}<td style="text-align:center"><span class="tag" style="background:${EST[M.total.est][1]}">${EST[M.total.est][0]}</span></td></tr></tbody>`;
+  const grupo=k=>{const g=M.filas.filter(f=>f.est===k); return [g.reduce((a,f)=>a+f.peso,0),g.length];};
+  document.getElementById("pmonc").innerHTML=["crece","estanca","cae"].map(k=>{const [p,n]=grupo(k);
+    return `<div style="--c:${EST[k][1]}"><div class="nm">${EST[k][0]}</div><div class="pc">${fmt(p,1)} %</div><div class="rg">del EMAE · ${n} de ${M.filas.length} sectores</div></div>`;}).join("");
+  const [pc,nc]=grupo("cae");
+  document.getElementById("pmont").textContent=`Monitor sectorial del EMAE · ${MES[mes-1]}-${y.slice(2)}: ${nc} de ${M.filas.length} sectores en caída`;
+  document.getElementById("pmonn").textContent=`Interanual y acumulado: serie original del INDEC. Tendencia: promedio de las variaciones mensuales desestacionalizadas de ${ini} a ${MES[mes-1]}; en caída si es menor a −0,2 %, estancado entre −0,2 % y +0,2 %, en crecimiento si es mayor a +0,2 %. Los sectores se desestacionalizan con un método propio más simple que el X-13 del INDEC (factores mensuales sin los años de pandemia), así que la tendencia de algunos sectores puede diferir unas décimas de la de otras consultoras; el total usa la serie desestacionalizada oficial. Peso: participación en el valor agregado de 2004, año base del EMAE. *Agro y pesca: ajuste estacional menos preciso. Se actualiza solo cuando el INDEC publica el EMAE. Fuente: INDEC, EMAE por sector de actividad.`;
+}
+setTimeout(monitorSectorial,0);
+
 // Ventas online y ventas en comercios
 function ventasComercio(){
   const V=(D.historicos||{}).ventas, m=css("--muted"), g=css("--line"), font={family:"IBM Plex Mono",size:11};
@@ -4177,7 +4314,7 @@ function servicios(){
   document.getElementById("nserv").textContent=`Último: USD ${fmt(u[i],0)} M en los 12 meses a ${mesCorto(u[0])}${a?`, ${fmt((u[i]/a[i]-1)*100,0)} % más que un año antes`:""}. Son los dólares que ingresan por el mercado de cambios por cada servicio (balance cambiario del BCRA), por eso pueden diferir de las estadísticas del INDEC. Fuente: BCRA vía datos.gob.ar.`;
 }
 document.querySelectorAll("[data-sv]").forEach(b=>b.onclick=()=>{svVista=b.dataset.sv;document.querySelectorAll("[data-sv]").forEach(x=>x.setAttribute("aria-pressed",x===b));servicios();});
-setTimeout(()=>{mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();sectorEmpleo();ventasComercio();ahorroDestino();salarioMandatos();energia();relativos();},0);
+setTimeout(()=>{mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();sectorEmpleo();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();},0);
 
 // Semáforo de actividad
 function semaforoTabla(){
@@ -4430,7 +4567,7 @@ function render(){
 
 }
 document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{mode=b.dataset.mode;document.querySelectorAll("[data-mode]").forEach(x=>x.setAttribute("aria-pressed",x===b));render();});
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();sectorEmpleo();ventasComercio();ahorroDestino();salarioMandatos();energia();relativos();inflacion();});
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();sectorEmpleo();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();});
 render();
 function avisos(){const A=D.avisos||[], el=document.getElementById("avisos"); el.innerHTML=A.length?`<section class="panel" style="border-color:var(--bad)"><div class="k" style="color:var(--bad)">Avisos de la última actualización</div><ul class="n" style="margin:6px 0 0;padding-left:18px">${A.map(a=>`<li>${a.replace(/</g,"&lt;")}</li>`).join("")}</ul></section>`:"";}
 avisos();
@@ -4463,7 +4600,7 @@ document.addEventListener("keydown",e=>{ if(e.target.tagName==="SELECT"||e.targe
 })();
 (function reloj(){const el=document.getElementById("clk"); const f=()=>{el.textContent=new Date().toLocaleString("es-AR",{day:"2-digit",month:"2-digit",year:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false})+" ART";}; f(); setInterval(f,30000);})();
 // Redibuja cuando termina de cargar la tipografía, para que las etiquetas midan bien
-if(document.fonts&&document.fonts.ready) document.fonts.ready.then(()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();sectorEmpleo();ventasComercio();ahorroDestino();salarioMandatos();energia();relativos();inflacion();});
+if(document.fonts&&document.fonts.ready) document.fonts.ready.then(()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();sectorEmpleo();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();});
 // Recarga la página cada 10 minutos para tomar la última versión generada
 // Recarga salteando la caché del navegador (agrega ?t=… al link)
 const recargar=()=>location.replace(location.pathname+"?t="+Date.now()+location.hash);
