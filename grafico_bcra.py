@@ -176,6 +176,10 @@ CONFIG_DEFECTO = {
         "haber_manual": {"2026-11": 444158.46},
         "bono": {"2023-12": 55000, "2024-03": 70000}
     },
+    "semaforo_manual": {
+        "_ayuda": "Datos del semáforo ya publicados por la fuente pero todavía no cargados en datos.gob.ar. Clave: nombre del indicador tal como aparece en el tablero; se ignoran solos cuando llega el dato oficial.",
+        "Confianza del consumidor (UTDT)": {"2026-11": 40.99}
+    },
     "reeleccion": {
         "_ayuda": "Riesgo país esperado si Milei es reelecto (riesgo_gana) y si pierde (riesgo_pierde). "
                   "La probabilidad implícita se interpola entre ambos. Valores calibrados con la serie de FMyA.",
@@ -608,13 +612,63 @@ SEMAFORO = [
 ]
 
 
-def semaforo(hoy, infl_mensual, extra=None):
+SIPA_PAGINA = "https://www.argentina.gob.ar/trabajo/estadisticas/situacion-y-evolucion-del-trabajo-registrado"
+
+
+def sipa_privado_desest():
+    """Asalariados privados registrados, serie desestacionalizada (Excel de la Secretaría de Trabajo, cuadro T.2.2).
+    Sale antes que la serie de datos.gob.ar."""
+    import re as _re
+    html_ = get_bytes(SIPA_PAGINA).decode("utf-8", "ignore")
+    links = sorted(set(_re.findall(r"/sites/default/files/trabajoregistrado_(\d{4})_estadisticas\.xlsx", html_)))
+    if not links:
+        return {}
+    filas = leer_hoja_xlsx(get_bytes(f"https://www.argentina.gob.ar/sites/default/files/trabajoregistrado_{links[-1]}_estadisticas.xlsx"), "T.2.2")
+    out = {}
+    for f in filas:
+        try:
+            a_, v_ = str(f["A"]).strip().rstrip("*").strip().lower(), float(f["B"])
+        except (KeyError, ValueError):
+            continue
+        try:  # fecha como número de Excel o como texto "ago-26"
+            d = dt.date(1899, 12, 30) + dt.timedelta(days=int(float(a_)))
+            out[d.strftime("%Y-%m")] = v_
+        except ValueError:
+            m_ = _re.match(r"([a-záé]{3})[a-z]*[-/ ]?(\d{2,4})$", a_)
+            meses = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+            if m_ and m_.group(1)[:3] in meses:
+                y_ = int(m_.group(2)); y_ = y_ + 2000 if y_ < 100 else y_
+                out[f"{y_}-{meses.index(m_.group(1)[:3]) + 1:02d}"] = v_
+    return out
+
+
+def semaforo(hoy, infl_mensual, extra=None, manual=None):
     desde = f"{hoy.year - 3}-01-01"
     ids = [x[3] for x in SEMAFORO if x[2] == "ds"]
     j = get_json(SERIES_URL.format(ids=",".join(ids + ["148.3_INIVELNAL_DICI_M_26"])) + f"&start_date={desde}")
     cols = {m["field"]["id"]: i for i, m in enumerate(j["meta"]) if "field" in m}
     serie_ds = {sid: {r[0][:7]: r[cols[sid]] for r in j["data"] if r[cols[sid]] is not None} for sid in ids}
     ipc = {r[0][:7]: r[cols["148.3_INIVELNAL_DICI_M_26"]] for r in j["data"] if r[cols["148.3_INIVELNAL_DICI_M_26"]]}
+    # Fuentes primarias que publican antes que datos.gob.ar
+    try:  # EMAE: serie desestacionalizada del Excel del INDEC
+        t_, _ = _xls_mensual(get_bytes(EMAE_TOT_URL), None, 2, [4])
+        if t_[4] and max(t_[4]) > max(serie_ds.get("143.3_NO_PR_2004_A_31", {"0": 0})):
+            serie_ds["143.3_NO_PR_2004_A_31"] = t_[4]
+    except Exception:
+        pass
+    try:  # Empleo privado registrado: Excel de la Secretaría de Trabajo
+        sp = sipa_privado_desest()
+        if sp and max(sp) > max(serie_ds.get("152.1_TL_SIN_EST_2009_M_13") or {"0": 0}):
+            serie_ds["152.1_TL_SIN_EST_2009_M_13"] = sp
+    except Exception:
+        pass
+    nombre_id = {x[1]: x[3] for x in SEMAFORO if x[2] == "ds"}
+    for nom, meses in (manual or {}).items():  # datos cargados a mano en config.json ("semaforo_manual")
+        sid = nombre_id.get(nom)
+        if sid and isinstance(meses, dict):
+            for mes, v in meses.items():
+                if v is not None and mes not in serie_ds.get(sid, {}):
+                    serie_ds.setdefault(sid, {})[mes] = float(v)
     for x in infl_mensual:  # extiende el IPC con los meses que datos.gob.ar todavía no cargó
         if x["mes"] not in ipc and _mes_ant(x["mes"]) in ipc:
             ipc[x["mes"]] = ipc[_mes_ant(x["mes"])] * (1 + x["valor"] / 100)
@@ -2332,7 +2386,7 @@ def main():
     except Exception as e:
         aviso(f"no se pudo armar el monitor sectorial del EMAE ({e})")
     try:
-        historicos["sec_empleo"] = sectores_empleo(hoy)
+        pass  # panel de sectores y empleo retirado
     except Exception as e:
         aviso(f"no se pudo armar crecimiento por sector y empleo ({e})")
     try:  # Brasil: reservas internacionales y dólar (Banco Central do Brasil, series SGS 13621 y 1)
@@ -2393,7 +2447,8 @@ def main():
         patent = {}
         aviso(f"no se pudieron traer los patentamientos ({e})")
     try:
-        sem = semaforo(hoy, inflacion.get("mensual", []), patent)
+        sem = semaforo(hoy, inflacion.get("mensual", []), patent,
+                       {k: v for k, v in cfg.get("semaforo_manual", {}).items() if not k.startswith("_")})
     except Exception as e:
         sem = []
         aviso(f"no se pudo armar el semáforo de actividad ({e})")
@@ -2848,13 +2903,6 @@ details.nota>p{margin:4px 0 2px!important;padding:0!important;color:#9a9a9a!impo
     <div class="gobs" id="pmonc"></div>
     <div class="tablewrap"><table class="mkt mon" id="tmon"></table></div>
     <p class="n" id="pmonn" style="margin:8px 0 0"></p>
-  </section>
-
-  <section data-sec="actividad" class="panel" id="psemp">
-    <div class="phead"><h2 id="psempt">Crecimiento por sector y cuánta gente trabaja en cada uno</h2></div>
-    <div class="gobs" id="psempc"></div>
-    <div class="chartbox" style="height:520px"><canvas id="c43" aria-label="Crecimiento de la actividad por sector y puestos de trabajo de cada sector"></canvas></div>
-    <p class="n" id="psempn" style="margin:8px 0 0"></p>
   </section>
 
   <section data-sec="actividad" class="panel" id="pvon">
@@ -4057,7 +4105,7 @@ function sectorEmpleo(){
   document.getElementById("psempt").textContent=`Crecimiento por sector (ene-${hasta} ${anio} vs ${+anio-1}) y cuánta gente trabaja en cada uno`;
   document.getElementById("psempn").textContent=`Barras: variación de la actividad de cada sector (EMAE del INDEC, serie original), acumulada de enero a ${hasta} contra el mismo período del año anterior; ► indica que la barra está recortada. Al lado: puestos de trabajo totales del sector (asalariados registrados, no registrados y no asalariados) y su variación interanual, de la Cuenta de generación del ingreso del INDEC (${tri}). El crecimiento ponderado por empleo muestra cómo le fue al sector donde trabaja el argentino promedio. No incluye servicio doméstico ni otros servicios comunitarios. Se actualiza solo: actividad cada mes, empleo cada trimestre. Fuente: INDEC vía datos.gob.ar.`;
 }
-setTimeout(sectorEmpleo,0);
+
 
 // Monitor sectorial del EMAE
 function monitorSectorial(){
@@ -4314,7 +4362,7 @@ function servicios(){
   document.getElementById("nserv").textContent=`Último: USD ${fmt(u[i],0)} M en los 12 meses a ${mesCorto(u[0])}${a?`, ${fmt((u[i]/a[i]-1)*100,0)} % más que un año antes`:""}. Son los dólares que ingresan por el mercado de cambios por cada servicio (balance cambiario del BCRA), por eso pueden diferir de las estadísticas del INDEC. Fuente: BCRA vía datos.gob.ar.`;
 }
 document.querySelectorAll("[data-sv]").forEach(b=>b.onclick=()=>{svVista=b.dataset.sv;document.querySelectorAll("[data-sv]").forEach(x=>x.setAttribute("aria-pressed",x===b));servicios();});
-setTimeout(()=>{mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();sectorEmpleo();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();},0);
+setTimeout(()=>{mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();},0);
 
 // Semáforo de actividad
 function semaforoTabla(){
@@ -4567,7 +4615,7 @@ function render(){
 
 }
 document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{mode=b.dataset.mode;document.querySelectorAll("[data-mode]").forEach(x=>x.setAttribute("aria-pressed",x===b));render();});
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();sectorEmpleo();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();});
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();});
 render();
 function avisos(){const A=D.avisos||[], el=document.getElementById("avisos"); el.innerHTML=A.length?`<section class="panel" style="border-color:var(--bad)"><div class="k" style="color:var(--bad)">Avisos de la última actualización</div><ul class="n" style="margin:6px 0 0;padding-left:18px">${A.map(a=>`<li>${a.replace(/</g,"&lt;")}</li>`).join("")}</ul></section>`:"";}
 avisos();
@@ -4600,7 +4648,7 @@ document.addEventListener("keydown",e=>{ if(e.target.tagName==="SELECT"||e.targe
 })();
 (function reloj(){const el=document.getElementById("clk"); const f=()=>{el.textContent=new Date().toLocaleString("es-AR",{day:"2-digit",month:"2-digit",year:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false})+" ART";}; f(); setInterval(f,30000);})();
 // Redibuja cuando termina de cargar la tipografía, para que las etiquetas midan bien
-if(document.fonts&&document.fonts.ready) document.fonts.ready.then(()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();sectorEmpleo();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();});
+if(document.fonts&&document.fonts.ready) document.fonts.ready.then(()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();});
 // Recarga la página cada 10 minutos para tomar la última versión generada
 // Recarga salteando la caché del navegador (agrega ?t=… al link)
 const recargar=()=>location.replace(location.pathname+"?t="+Date.now()+location.hash);
