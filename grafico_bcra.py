@@ -3911,23 +3911,17 @@ function reeleccion(){
   const desde=rePer==="anio"?`${+ult.slice(0,4)-1}-12-31`:rePer==="12"?(()=>{const d=new Date(ult);d.setFullYear(d.getFullYear()-1);return d.toISOString().slice(0,10);})():"2024-01-01";
   const S=R.riesgo.filter(x=>x[0]>=desde), L=S.map(x=>x[0]), P=S.map(x=>prob(x[1]));
   const icgM=Object.fromEntries(R.icg); const icg=L.map(f=>{let v=null; for(const [k,x] of R.icg){ if(k<=f.slice(0,7)) v=x; } return v;});
-  // Polymarket: probabilidad de que gane Milei, para comparar con la implícita en el riesgo país
-  const PM=(((D.historicos||{}).polymarket||{}).candidatos||[]).find(c=>/milei/i.test(c.nombre));
-  const pmS=PM&&PM.serie?PM.serie:[]; const pm=L.map(f=>{ if(!pmS.length||f<pmS[0][0]) return null; let v=null; for(const [k,x] of pmS){ if(k<=f) v=x; else break; } return v;});
-  if(PM&&pm.length&&L[L.length-1]>=pmS[pmS.length-1][0]) pm[pm.length-1]=PM.prob;
   const m=css("--muted"), g=css("--line"), font={family:"IBM Plex Mono",size:11};
   const iU=P.length-1, iMax=P.indexOf(Math.max(...P)), iMin=P.indexOf(Math.min(...P));
   const lab=[[0,iU,`${fmt(P[iU],0)}%`,"#3a8ee6"],[0,iMax,`${fmt(P[iMax],0)}%`,"#3a8ee6"]]; if(iMin!==iU) lab.push([0,iMin,`${fmt(P[iMin],0)}%`,"#3a8ee6",false]);
   const iI=icg.length-1; if(icg[iI]!=null) lab.push([1,iI,fmt(icg[iI],2),"#ffb000",false]);
-  if(pm.length&&pm[pm.length-1]!=null) lab.push([2,pm.length-1,`${fmt(pm[pm.length-1],0)}%`,"#a78bfa",false]);
   c23?.destroy();
   c23=new Chart(document.getElementById("c23"),{type:"line",data:{labels:L.map(f=>dmy(f).slice(0,5)),datasets:[
       {label:"Probabilidad de reelección implícita en el riesgo país",data:P,borderColor:"#3a8ee6",borderWidth:2.2,pointRadius:0,tension:.1,yAxisID:"y"},
-      {label:"Confianza en el Gobierno (ICG UTDT, der.)",data:icg,borderColor:"#ffb000",borderWidth:2,pointRadius:0,stepped:true,yAxisID:"y2"},
-      {label:"Milei gana según Polymarket",data:pm,borderColor:"#a78bfa",borderWidth:2,borderDash:[5,3],pointRadius:0,tension:.1,spanGaps:true,yAxisID:"y",hidden:!pm.some(v=>v!=null)}]},
+      {label:"Confianza en el Gobierno (ICG UTDT, der.)",data:icg,borderColor:"#ffb000",borderWidth:2,pointRadius:0,stepped:true,yAxisID:"y2"}]},
     options:{responsive:true,maintainAspectRatio:false,animation:false,interaction:{mode:"index",intersect:false},
       plugins:{legend:{labels:{color:m,boxWidth:12,font}},etiquetas:{lista:lab},tooltip:{callbacks:{title:it=>dmy(L[it[0].dataIndex]),
-        label:it=>it.raw==null?null:it.datasetIndex===0?`Prob. reelección: ${fmt(it.raw,0)} % (riesgo ${fmt(S[it.dataIndex][1],0)} pb)`:it.datasetIndex===2?`Polymarket: ${fmt(it.raw,1)} %`:`ICG: ${fmt(it.raw,2)}`}}},
+        label:it=>it.raw==null?null:it.datasetIndex===0?`Prob. reelección: ${fmt(it.raw,0)} % (riesgo ${fmt(S[it.dataIndex][1],0)} pb)`:`ICG: ${fmt(it.raw,2)}`}}},
       scales:{x:{grid:{display:false},ticks:{color:m,font,maxTicksLimit:14,maxRotation:0}},
         y:{grid:{color:g},ticks:{color:"#3a8ee6",font,callback:v=>v+" %"},title:{display:true,text:"Probabilidad",color:m,font}},
         y2:{position:"right",grid:{display:false},ticks:{color:"#ffb000",font,callback:v=>fmt(v,1)},title:{display:true,text:"ICG (0 a 5)",color:m,font}}}},plugins:[etiquetas]});
@@ -3937,9 +3931,8 @@ function reeleccion(){
     `<div style="--c:#3a8ee6"><div class="nm">PROB. REELECCIÓN · ${dmy(u[0])}</div><div class="pc">${fmt(prob(u[1]),0)} %</div><div class="rg">riesgo país ${fmt(u[1],0)} pb</div></div>`+
     `<div style="--c:${prob(u[1])>=prob(a[1])?"#00d26a":"#ff3b3b"}"><div class="nm">VS INICIO DEL PERÍODO</div><div class="pc">${prob(u[1])-prob(a[1])>0?"+":""}${fmt(prob(u[1])-prob(a[1]),0)} pp</div><div class="rg">${fmt(prob(a[1]),0)} % el ${dmy(a[0])}</div></div>`+
     `<div style="--c:#3a8ee6"><div class="nm">MÁXIMO DEL PERÍODO</div><div class="pc">${fmt(P[iMax],0)} %</div><div class="rg">${dmy(L[iMax])}</div></div>`+
-    `<div style="--c:#ffb000"><div class="nm">ICG UTDT · ${MES[+ic[0].slice(5)-1]}-${ic[0].slice(2,4)}</div><div class="pc">${fmt(ic[1],2)}</div><div class="rg">${icA?`${ic[1]-icA[1]>0?"▲ +":"▼ "}${fmt(ic[1]-icA[1],2)} vs mes anterior`:""}</div></div>`+
-    (PM?`<div style="--c:#a78bfa"><div class="nm">POLYMARKET · GANA MILEI</div><div class="pc">${fmt(PM.prob,1)} %</div><div class="rg">${PM.prob-prob(u[1])>0?"+":""}${fmt(PM.prob-prob(u[1]),0)} pp vs riesgo país</div></div>`:"");
-  document.getElementById("nre").textContent=`La probabilidad interpola el riesgo país entre ${fmt(R.gana,0)} pb (si Milei es reelecto) y ${fmt(R.pierde,0)} pb (si pierde): a menor riesgo país, mayor probabilidad implícita. Los dos extremos se editan en config.json y están calibrados para replicar la serie de FMyA. El ICG de la Universidad Torcuato Di Tella va de 0 a 5 y es mensual. La línea punteada violeta es la probabilidad de que Milei gane en 2027 según Polymarket, para comparar con la que descuentan los bonos. Fuentes: Ámbito y ArgentinaDatos (riesgo país), UTDT vía datos.gob.ar, Polymarket.`;
+    `<div style="--c:#ffb000"><div class="nm">ICG UTDT · ${MES[+ic[0].slice(5)-1]}-${ic[0].slice(2,4)}</div><div class="pc">${fmt(ic[1],2)}</div><div class="rg">${icA?`${ic[1]-icA[1]>0?"▲ +":"▼ "}${fmt(ic[1]-icA[1],2)} vs mes anterior`:""}</div></div>`;
+  document.getElementById("nre").textContent=`La probabilidad interpola el riesgo país entre ${fmt(R.gana,0)} pb (si Milei es reelecto) y ${fmt(R.pierde,0)} pb (si pierde): a menor riesgo país, mayor probabilidad implícita. Los dos extremos se editan en config.json y están calibrados para replicar la serie de FMyA. El ICG de la Universidad Torcuato Di Tella va de 0 a 5 y es mensual. Fuentes: Ámbito y ArgentinaDatos (riesgo país), UTDT vía datos.gob.ar.`;
 }
 document.querySelectorAll("[data-re]").forEach(b=>b.onclick=()=>{rePer=b.dataset.re;document.querySelectorAll("[data-re]").forEach(x=>x.setAttribute("aria-pressed",x===b));reeleccion();});
 setTimeout(reeleccion,0);
