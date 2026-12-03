@@ -1351,6 +1351,7 @@ MERVAL_FACTOR = 2843310.56 / 100000
 MERVAL_CAMBIO = "2026-10-16"
 MERVAL_2001_2005 = {"2001-12": 295.0, "2002-01": 439.0, "2002-02": 398.0, "2002-03": 436.0, "2002-04": 388.0, "2002-05": 318.0, "2002-06": 351.0, "2002-07": 359.0, "2002-08": 375.0, "2002-09": 395.0, "2002-10": 435.0, "2002-11": 498.0, "2002-12": 525.0, "2003-01": 550.0, "2003-02": 594.0, "2003-03": 567.0, "2003-04": 636.0, "2003-05": 678.0, "2003-06": 766.0, "2003-07": 755.0, "2003-08": 713.0, "2003-09": 828.0, "2003-10": 930.0, "2003-11": 997.0, "2003-12": 1072.0, "2004-01": 1141.0, "2004-02": 1183.0, "2004-03": 1202.0, "2004-04": 1078.0, "2004-05": 953.0, "2004-06": 946.0, "2004-07": 966.0, "2004-08": 952.0, "2004-09": 1143.0, "2004-10": 1287.0, "2004-11": 1213.0, "2004-12": 1375.0, "2005-01": 1374.0, "2005-02": 1559.0, "2005-03": 1400.0, "2005-04": 1348.0, "2005-05": 1486.0, "2005-06": 1367.0, "2005-07": 1508.0}  # cierres mensuales anteriores a la serie de Ámbito
 MERVAL_ARCHIVO = os.path.join(BASE, "historial_merval.json")
+MERVAL_SP_ARCHIVO = os.path.join(BASE, "merval_sp_historico.json")
 
 
 def _rava_merval(fecha):
@@ -1392,12 +1393,10 @@ def merval_diario(hoy):
             json.dump(dict(sorted(nuevo.items())), f, indent=0)
     except Exception:
         pass
-    serie = {}
-    for fila in get_json(f"https://mercados.ambito.com//indice/.merv/historico-general/2005-08-01/{MERVAL_CAMBIO}")[1:]:
-        d_, m_, y_ = fila[0].split("-")
-        k = f"{y_}-{m_}-{d_}"
-        if k <= MERVAL_CAMBIO:
-            serie[k] = float(fila[2].replace(".", "").replace(",", "."))
+    # S&P Merval hasta el cambio de índice: serie cerrada que ya no cambia. Ámbito la dio de baja (404) en dic-2026,
+    # así que se guarda en el repo (cierres de fin de mes 2005-2026 y el último día, 16/10/2026).
+    with open(MERVAL_SP_ARCHIVO, encoding="utf-8") as f:
+        serie = {k: v for k, v in json.load(f).items() if k <= MERVAL_CAMBIO}
     for k, v in nuevo.items():  # MSCI Merval llevado a puntos del S&P Merval
         if k > MERVAL_CAMBIO:
             serie[k] = v * MERVAL_FACTOR
@@ -1419,6 +1418,78 @@ def merval_datos(hoy):
     if "d" not in MERVAL_CACHE:
         MERVAL_CACHE["d"], MERVAL_CACHE["n"] = merval_diario(hoy)
     return MERVAL_CACHE["d"], MERVAL_CACHE["n"]
+
+
+POLY_EVENTO = "https://gamma-api.polymarket.com/events?slug=argentina-presidential-election-winner"
+POLY_HIST = "https://clob.polymarket.com/prices-history?market={tok}&interval=max&fidelity=1440"
+SFS_URL = "https://bondterminal.com/api/sovereign-signal"
+
+
+def polymarket_elecciones():
+    """Probabilidad de cada candidato (mercado "Argentina Presidential Election Winner" 2027) y su historia diaria."""
+    ev = get_json(POLY_EVENTO)[0]
+    cands = []
+    for m in ev.get("markets", []):
+        if m.get("closed") or "outcomePrices" not in m:
+            continue
+        p = float(json.loads(m["outcomePrices"])[0])
+        bid, ask = m.get("bestBid"), m.get("bestAsk")
+        if bid is not None and ask is not None and float(ask) - float(bid) <= 0.1:
+            p = (float(bid) + float(ask)) / 2  # punto medio, igual que muestra Polymarket
+        cands.append({"nombre": m.get("groupItemTitle") or m.get("question"), "prob": round(p * 100, 1),
+                      "d1": round(float(m.get("oneDayPriceChange") or 0) * 100, 1),
+                      "vol": round(float(m.get("volumeNum") or 0)), "tok": json.loads(m["clobTokenIds"])[0]})
+    cands.sort(key=lambda c: -c["prob"])
+    for c in cands[:5]:  # historia diaria de los cinco primeros
+        try:
+            h = get_json(POLY_HIST.format(tok=c["tok"])).get("history", [])
+            serie = {}
+            for x in h:
+                serie[dt.datetime.fromtimestamp(x["t"], dt.timezone.utc).date().isoformat()] = round(x["p"] * 100, 1)
+            c["serie"] = sorted(serie.items())
+        except Exception:
+            c["serie"] = []
+    for c in cands:
+        c.pop("tok", None)
+    return {"candidatos": cands, "volumen": round(float(ev.get("volume") or 0)), "fecha_eleccion": "2027-10-24",
+            "url": "https://polymarket.com/es/event/argentina-presidential-election-winner"}
+
+
+def sfs_paises():
+    """BT-SFS (fundamentos 0-100) y spread del bono de referencia de cada país, más la curva ajustada."""
+    import math
+    j = get_json(SFS_URL)
+    paises, pts = [], []
+    for c in j.get("countries", []):
+        b, f, r = c.get("bond") or {}, c.get("fit") or {}, c.get("rating") or {}
+        comp = (r.get("composite") or "").replace("−", "-")
+        if c.get("status") == "distressed" or comp.startswith("D"):
+            cat = "DEF"
+        elif not comp:
+            cat = "NR"
+        elif comp.startswith("A"):
+            cat = "A"
+        elif comp.startswith("BBB"):
+            cat = "BBB"
+        elif comp.startswith("BB"):
+            cat = "BB"
+        elif comp.startswith("B"):
+            cat = "B"
+        else:
+            cat = "CCC"
+        reg = c.get("region", "")
+        region = ("latam" if "Latin" in reg else "europa" if "Europe" in reg else "mena" if "Middle East" in reg
+                  else "africa" if "Africa" in reg else "asia")
+        paises.append({"cod": c["countryCode"], "nombre": c.get("name"), "score": c.get("score"), "spread": b.get("spreadBps"),
+                       "rating": r.get("composite"), "cat": cat, "region": region, "rank": c.get("rank"),
+                       "bono": b.get("ticker"), "residuo": f.get("residualBps")})
+        if f.get("fittedSpreadBps") and c.get("score") is not None:
+            pts.append((c["score"], math.log(f["fittedSpreadBps"])))
+    if len(pts) < 2:
+        raise ValueError("sin curva ajustada")
+    n = len(pts); mx = sum(x for x, _ in pts) / n; my = sum(y for _, y in pts) / n
+    b_ = sum((x - mx) * (y - my) for x, y in pts) / sum((x - mx) ** 2 for x, _ in pts)
+    return {"paises": paises, "curva": [my - b_ * mx, b_], "fecha": j.get("marketDate"), "version": j.get("scoreVersion")}
 
 
 def dia_habil_siguiente(d):
@@ -2266,6 +2337,21 @@ def main():
                                     "gana": rcfg["riesgo_gana"], "pierde": rcfg["riesgo_pierde"]}
     except Exception as e:
         aviso(f"no se pudo armar la probabilidad de reelección ({e})")
+    try:  # Probabilidad de default implícita en el riesgo país, serie completa desde 1999
+        rd = {x["fecha"]: float(x["valor"]) for x in get_json(RIESGO_URL)}
+        rd.update(dict((historicos.get("reeleccion") or {}).get("riesgo", [])))
+        historicos["default"] = {"riesgo": sorted(rd.items()),
+                                 "recovery": float(cfg.get("default", {}).get("recovery", 0.25))}
+    except Exception as e:
+        aviso(f"no se pudo armar la probabilidad de default ({e})")
+    try:  # Polymarket: quién gana las presidenciales 2027 (se consulta desde los servidores de GitHub)
+        historicos["polymarket"] = polymarket_elecciones()
+    except Exception as e:
+        aviso(f"no se pudo traer Polymarket ({e})")
+    try:  # BondTerminal: puntaje de fundamentos (BT-SFS) contra spread soberano de ~50 países
+        historicos["sfs"] = sfs_paises()
+    except Exception as e:
+        aviso(f"no se pudo traer el BT-SFS de BondTerminal ({e})")
     try:  # Balance comercial (INDEC) y EMAE desestacionalizado
         jc = get_json(SERIES_URL.format(ids="75.3_IETG_0_M_31,76.3_ITG_0_M_17,143.3_NO_PR_2004_A_31") + "&start_date=2010-01-01")
         cc = {m.get("field", {}).get("id"): i for i, m in enumerate(jc["meta"])}
@@ -2558,6 +2644,11 @@ def main():
             for x in mezclar(rp, "riesgo", extras):
                 rmap[x["fecha"]] = x["valor"]
             historicos["reeleccion"]["riesgo"] = sorted(rmap.items())
+        if "default" in historicos:
+            dmap = dict(historicos["default"]["riesgo"])
+            for x in mezclar(rp, "riesgo", extras):
+                dmap[x["fecha"]] = x["valor"]
+            historicos["default"]["riesgo"] = sorted(dmap.items())
     except Exception:
         pass
     compras = mezclar(api_c, "compra", extras)
@@ -2824,6 +2915,7 @@ canvas{image-rendering:auto}
   .wrap>*{grid-column:1/-1}
   .wrap>section.panel{grid-column:auto}
   .wrap>section.panel.ancho,.wrap>section.panel.solo{grid-column:1/-1}
+  .wrap.tab{grid-auto-flow:row dense}
   .duo{grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:14px!important}
 }
 /* notas plegables, paneles con la misma altura por fila y detalles finos */
@@ -3037,9 +3129,56 @@ details.nota>p{margin:4px 0 2px!important;padding:0!important;color:#9a9a9a!impo
         <button type="button" data-re="12" aria-pressed="false">12 meses</button>
         <button type="button" data-re="todo" aria-pressed="false">Desde 2024</button>
       </div></div>
-    <div class="gobs" id="recards"></div>
+    <div class="gobs" id="recards" style="grid-template-columns:repeat(5,minmax(0,1fr))"></div>
     <div class="chartbox" style="height:380px"><canvas id="c23" aria-label="Probabilidad de reelección implícita en el riesgo país y el Índice de Confianza en el Gobierno"></canvas></div>
     <p class="n" id="nre" style="margin:8px 0 0"></p>
+  </section>
+
+  <section data-sec="bonos" class="panel" id="ppoly">
+    <div class="phead"><h2>Presidenciales 2027 según Polymarket</h2>
+      <div class="seg" role="group" aria-label="Período">
+        <button type="button" data-po="90" aria-pressed="false">90 días</button>
+        <button type="button" data-po="todo" aria-pressed="true">Todo</button>
+      </div></div>
+    <div class="gobs" id="pocards"></div>
+    <div class="chartbox" style="height:340px"><canvas id="c50" aria-label="Probabilidad de ganar las presidenciales 2027 de cada candidato según Polymarket"></canvas></div>
+    <p class="n" id="npo" style="margin:8px 0 0"></p>
+  </section>
+
+  <section data-sec="bonos" class="panel" id="pdef">
+    <div class="phead"><h2>Probabilidad de default implícita en el riesgo país</h2>
+      <div class="seg" role="group" aria-label="Período">
+        <button type="button" data-pd="1" aria-pressed="false">12 meses</button>
+        <button type="button" data-pd="5" aria-pressed="false">5 años</button>
+        <button type="button" data-pd="todo" aria-pressed="true">Desde 1999</button>
+      </div>
+      <div class="seg" role="group" aria-label="Recupero supuesto">
+        <button type="button" data-rec="0.25" aria-pressed="true">Rec. 25%</button>
+        <button type="button" data-rec="0.4" aria-pressed="false">40%</button>
+        <button type="button" data-rec="0.55" aria-pressed="false">55%</button>
+      </div></div>
+    <div class="gobs" id="pdcards"></div>
+    <div class="chartbox" style="height:360px"><canvas id="c51" aria-label="Probabilidad de default acumulada a 1, 5 y 10 años implícita en el riesgo país"></canvas></div>
+    <p class="n" id="npd" style="margin:8px 0 0"></p>
+  </section>
+
+  <section data-sec="bonos" class="panel" id="psfs">
+    <div class="phead"><h2 id="psfst">Fundamentos contra spread: BT-SFS de BondTerminal</h2>
+      <div class="seg" role="group" aria-label="Región">
+        <button type="button" data-sr="todo" aria-pressed="true">Todos</button>
+        <button type="button" data-sr="latam" aria-pressed="false">Latam</button>
+        <button type="button" data-sr="europa" aria-pressed="false">Europa y A. Central</button>
+        <button type="button" data-sr="mena" aria-pressed="false">Medio Oriente</button>
+        <button type="button" data-sr="africa" aria-pressed="false">África</button>
+        <button type="button" data-sr="asia" aria-pressed="false">Asia</button>
+      </div>
+      <div class="seg" role="group" aria-label="Escala">
+        <button type="button" data-ss="lin" aria-pressed="true">Lineal</button>
+        <button type="button" data-ss="log" aria-pressed="false">Log</button>
+      </div></div>
+    <div class="gobs" id="sfscards"></div>
+    <div class="chartbox" style="height:520px"><canvas id="c52" aria-label="Puntaje de fundamentos BT-SFS contra spread soberano por país"></canvas></div>
+    <p class="n" id="nsfs" style="margin:8px 0 0"></p>
   </section>
 
   <section data-sec="bonos" class="panel" id="pfis">
@@ -3055,18 +3194,16 @@ details.nota>p{margin:4px 0 2px!important;padding:0!important;color:#9a9a9a!impo
     <p class="n" id="npre" style="margin:8px 0 0"></p>
   </section>
 
-  <div class="duo">
-    <section data-sec="bonos" class="panel" id="pk">
-      <div class="phead"><h2>Escenarios: precio según probabilidad K</h2></div>
-      <div class="tablewrap"><table class="esc" id="tesc"></table></div>
-      <p class="n" id="nesc" style="margin:8px 0 0"></p>
-    </section>
-    <section data-sec="reservas" class="panel" id="rn">
-      <div class="phead"><h2>Reservas netas y convertibilidad</h2></div>
-      <div class="tablewrap"><table class="rnt" id="trn"></table></div>
-      <p class="n" id="nrn" style="margin:8px 0 0"></p>
-    </section>
-  </div>
+  <section data-sec="bonos" class="panel" id="pk">
+    <div class="phead"><h2>Escenarios: precio según probabilidad K</h2></div>
+    <div class="tablewrap"><table class="esc" id="tesc"></table></div>
+    <p class="n" id="nesc" style="margin:8px 0 0"></p>
+  </section>
+  <section data-sec="reservas" class="panel" id="rn">
+    <div class="phead"><h2>Reservas netas y convertibilidad</h2></div>
+    <div class="tablewrap"><table class="rnt" id="trn"></table></div>
+    <p class="n" id="nrn" style="margin:8px 0 0"></p>
+  </section>
 
   <section data-sec="reservas" class="panel" id="pgob">
     <div class="phead"><h2>Reservas internacionales del BCRA por gobierno</h2></div>
@@ -3252,18 +3389,23 @@ details.nota>p{margin:4px 0 2px!important;padding:0!important;color:#9a9a9a!impo
 const D = /*__DATOS__*/null;
 // Diseño en PC: paneles de a dos columnas; los que tienen tablas, calculadoras o mucho detalle van a todo el ancho
 (function(){
-  const ANCHOS=["psemp","preal","pitc","pjub","psm","psec","pcom2","pvon","pmerc","prend","ptsem","psem","pbm","pene","prel","ppob","pbma","pfis","pbrres"];
+  const ANCHOS=["psemp","preal","pitc","pjub","psm","psec","pcom2","pvon","pmerc","prend","ptsem","psem","pbm","pene","prel","ppob","pbma","pfis","pbrres","psfs"], MEDIOS=["pk","rn"];
   document.querySelectorAll(".wrap>section.panel").forEach((p,i)=>{
+    if(MEDIOS.includes(p.id)) return;  // tablas chicas que van de a dos, al lado de otro panel
     if(ANCHOS.includes(p.id)||p.querySelector("table,.calc,.duo")||i===0) p.classList.add("ancho");
   });
   // si un gráfico chico queda solo en su fila (por la pestaña elegida), ocupa todo el ancho en vez de dejar un hueco
   function acomodar(){
+    // En TODO se respeta el orden: un gráfico chico que queda solo antes de uno ancho ocupa toda la fila.
+    // En las demás pestañas los chicos se acomodan de a dos (la grilla rellena los huecos) y solo el último impar va a todo el ancho.
+    const todo=!document.querySelector('#fk button[aria-pressed="true"]')||document.querySelector('#fk button[aria-pressed="true"]').dataset.tab==="todo";
+    document.querySelector(".wrap").classList.toggle("tab",!todo);
     let racha=[];
     const cerrar=()=>{ if(racha.length%2===1) racha[racha.length-1].classList.add("solo"); racha=[]; };
     document.querySelectorAll(".wrap>section.panel").forEach(p=>{
       p.classList.remove("solo");
       if(p.offsetParent===null) return;          // oculto en esta pestaña
-      if(p.classList.contains("ancho")){ cerrar(); return; }
+      if(p.classList.contains("ancho")){ if(todo) cerrar(); return; }
       racha.push(p);
     });
     cerrar();
@@ -3769,17 +3911,23 @@ function reeleccion(){
   const desde=rePer==="anio"?`${+ult.slice(0,4)-1}-12-31`:rePer==="12"?(()=>{const d=new Date(ult);d.setFullYear(d.getFullYear()-1);return d.toISOString().slice(0,10);})():"2024-01-01";
   const S=R.riesgo.filter(x=>x[0]>=desde), L=S.map(x=>x[0]), P=S.map(x=>prob(x[1]));
   const icgM=Object.fromEntries(R.icg); const icg=L.map(f=>{let v=null; for(const [k,x] of R.icg){ if(k<=f.slice(0,7)) v=x; } return v;});
+  // Polymarket: probabilidad de que gane Milei, para comparar con la implícita en el riesgo país
+  const PM=(((D.historicos||{}).polymarket||{}).candidatos||[]).find(c=>/milei/i.test(c.nombre));
+  const pmS=PM&&PM.serie?PM.serie:[]; const pm=L.map(f=>{ if(!pmS.length||f<pmS[0][0]) return null; let v=null; for(const [k,x] of pmS){ if(k<=f) v=x; else break; } return v;});
+  if(PM&&pm.length&&L[L.length-1]>=pmS[pmS.length-1][0]) pm[pm.length-1]=PM.prob;
   const m=css("--muted"), g=css("--line"), font={family:"IBM Plex Mono",size:11};
   const iU=P.length-1, iMax=P.indexOf(Math.max(...P)), iMin=P.indexOf(Math.min(...P));
   const lab=[[0,iU,`${fmt(P[iU],0)}%`,"#3a8ee6"],[0,iMax,`${fmt(P[iMax],0)}%`,"#3a8ee6"]]; if(iMin!==iU) lab.push([0,iMin,`${fmt(P[iMin],0)}%`,"#3a8ee6",false]);
   const iI=icg.length-1; if(icg[iI]!=null) lab.push([1,iI,fmt(icg[iI],2),"#ffb000",false]);
+  if(pm.length&&pm[pm.length-1]!=null) lab.push([2,pm.length-1,`${fmt(pm[pm.length-1],0)}%`,"#a78bfa",false]);
   c23?.destroy();
   c23=new Chart(document.getElementById("c23"),{type:"line",data:{labels:L.map(f=>dmy(f).slice(0,5)),datasets:[
       {label:"Probabilidad de reelección implícita en el riesgo país",data:P,borderColor:"#3a8ee6",borderWidth:2.2,pointRadius:0,tension:.1,yAxisID:"y"},
-      {label:"Confianza en el Gobierno (ICG UTDT, der.)",data:icg,borderColor:"#ffb000",borderWidth:2,pointRadius:0,stepped:true,yAxisID:"y2"}]},
+      {label:"Confianza en el Gobierno (ICG UTDT, der.)",data:icg,borderColor:"#ffb000",borderWidth:2,pointRadius:0,stepped:true,yAxisID:"y2"},
+      {label:"Milei gana según Polymarket",data:pm,borderColor:"#a78bfa",borderWidth:2,borderDash:[5,3],pointRadius:0,tension:.1,spanGaps:true,yAxisID:"y",hidden:!pm.some(v=>v!=null)}]},
     options:{responsive:true,maintainAspectRatio:false,animation:false,interaction:{mode:"index",intersect:false},
       plugins:{legend:{labels:{color:m,boxWidth:12,font}},etiquetas:{lista:lab},tooltip:{callbacks:{title:it=>dmy(L[it[0].dataIndex]),
-        label:it=>it.raw==null?null:it.datasetIndex===0?`Prob. reelección: ${fmt(it.raw,0)} % (riesgo ${fmt(S[it.dataIndex][1],0)} pb)`:`ICG: ${fmt(it.raw,2)}`}}},
+        label:it=>it.raw==null?null:it.datasetIndex===0?`Prob. reelección: ${fmt(it.raw,0)} % (riesgo ${fmt(S[it.dataIndex][1],0)} pb)`:it.datasetIndex===2?`Polymarket: ${fmt(it.raw,1)} %`:`ICG: ${fmt(it.raw,2)}`}}},
       scales:{x:{grid:{display:false},ticks:{color:m,font,maxTicksLimit:14,maxRotation:0}},
         y:{grid:{color:g},ticks:{color:"#3a8ee6",font,callback:v=>v+" %"},title:{display:true,text:"Probabilidad",color:m,font}},
         y2:{position:"right",grid:{display:false},ticks:{color:"#ffb000",font,callback:v=>fmt(v,1)},title:{display:true,text:"ICG (0 a 5)",color:m,font}}}},plugins:[etiquetas]});
@@ -3789,11 +3937,121 @@ function reeleccion(){
     `<div style="--c:#3a8ee6"><div class="nm">PROB. REELECCIÓN · ${dmy(u[0])}</div><div class="pc">${fmt(prob(u[1]),0)} %</div><div class="rg">riesgo país ${fmt(u[1],0)} pb</div></div>`+
     `<div style="--c:${prob(u[1])>=prob(a[1])?"#00d26a":"#ff3b3b"}"><div class="nm">VS INICIO DEL PERÍODO</div><div class="pc">${prob(u[1])-prob(a[1])>0?"+":""}${fmt(prob(u[1])-prob(a[1]),0)} pp</div><div class="rg">${fmt(prob(a[1]),0)} % el ${dmy(a[0])}</div></div>`+
     `<div style="--c:#3a8ee6"><div class="nm">MÁXIMO DEL PERÍODO</div><div class="pc">${fmt(P[iMax],0)} %</div><div class="rg">${dmy(L[iMax])}</div></div>`+
-    `<div style="--c:#ffb000"><div class="nm">ICG UTDT · ${MES[+ic[0].slice(5)-1]}-${ic[0].slice(2,4)}</div><div class="pc">${fmt(ic[1],2)}</div><div class="rg">${icA?`${ic[1]-icA[1]>0?"▲ +":"▼ "}${fmt(ic[1]-icA[1],2)} vs mes anterior`:""}</div></div>`;
-  document.getElementById("nre").textContent=`La probabilidad interpola el riesgo país entre ${fmt(R.gana,0)} pb (si Milei es reelecto) y ${fmt(R.pierde,0)} pb (si pierde): a menor riesgo país, mayor probabilidad implícita. Los dos extremos se editan en config.json y están calibrados para replicar la serie de FMyA. El ICG de la Universidad Torcuato Di Tella va de 0 a 5 y es mensual. Fuentes: Ámbito y ArgentinaDatos (riesgo país), UTDT vía datos.gob.ar.`;
+    `<div style="--c:#ffb000"><div class="nm">ICG UTDT · ${MES[+ic[0].slice(5)-1]}-${ic[0].slice(2,4)}</div><div class="pc">${fmt(ic[1],2)}</div><div class="rg">${icA?`${ic[1]-icA[1]>0?"▲ +":"▼ "}${fmt(ic[1]-icA[1],2)} vs mes anterior`:""}</div></div>`+
+    (PM?`<div style="--c:#a78bfa"><div class="nm">POLYMARKET · GANA MILEI</div><div class="pc">${fmt(PM.prob,1)} %</div><div class="rg">${PM.prob-prob(u[1])>0?"+":""}${fmt(PM.prob-prob(u[1]),0)} pp vs riesgo país</div></div>`:"");
+  document.getElementById("nre").textContent=`La probabilidad interpola el riesgo país entre ${fmt(R.gana,0)} pb (si Milei es reelecto) y ${fmt(R.pierde,0)} pb (si pierde): a menor riesgo país, mayor probabilidad implícita. Los dos extremos se editan en config.json y están calibrados para replicar la serie de FMyA. El ICG de la Universidad Torcuato Di Tella va de 0 a 5 y es mensual. La línea punteada violeta es la probabilidad de que Milei gane en 2027 según Polymarket, para comparar con la que descuentan los bonos. Fuentes: Ámbito y ArgentinaDatos (riesgo país), UTDT vía datos.gob.ar, Polymarket.`;
 }
 document.querySelectorAll("[data-re]").forEach(b=>b.onclick=()=>{rePer=b.dataset.re;document.querySelectorAll("[data-re]").forEach(x=>x.setAttribute("aria-pressed",x===b));reeleccion();});
 setTimeout(reeleccion,0);
+
+// Polymarket: presidenciales 2027
+let c50, poPer="todo";
+const POCOL=["#a78bfa","#3a8ee6","#00d26a","#ffb000","#ff6b9a"];
+function polymarket(){
+  const P=(D.historicos||{}).polymarket, panel=document.getElementById("ppoly");
+  if(!P||!P.candidatos||!P.candidatos.length){panel.style.display="none";return;}
+  const C=P.candidatos.filter(c=>c.serie&&c.serie.length>1).slice(0,5);
+  const fechas=[...new Set(C.flatMap(c=>c.serie.map(x=>x[0])))].sort();
+  const ult=fechas[fechas.length-1]; let desde=fechas[0];
+  if(poPer==="90"){const d=new Date(ult);d.setDate(d.getDate()-90);desde=d.toISOString().slice(0,10);}
+  const L=fechas.filter(f=>f>=desde);
+  const m=css("--muted"), g=css("--line"), font={family:"IBM Plex Mono",size:11};
+  const ds=C.map((c,i)=>{const mp=Object.fromEntries(c.serie); let v=null;
+    return {label:c.nombre,data:L.map(f=>{if(mp[f]!=null) v=mp[f]; return v;}),borderColor:POCOL[i],borderWidth:i<2?2.4:1.6,pointRadius:0,tension:.15,spanGaps:true};});
+  const lab=ds.map((d,i)=>[i,d.data.length-1,`${fmt(C[i].prob,1)}%`,POCOL[i]]);
+  c50?.destroy();
+  c50=new Chart(document.getElementById("c50"),{type:"line",data:{labels:L.map(f=>dmy(f).slice(0,5)),datasets:ds},
+    options:{responsive:true,maintainAspectRatio:false,animation:false,interaction:{mode:"index",intersect:false},layout:{padding:{right:40}},
+      plugins:{legend:{labels:{color:m,boxWidth:12,font}},etiquetas:{lista:lab},tooltip:{callbacks:{title:it=>dmy(L[it[0].dataIndex]),label:it=>it.raw==null?null:`${it.dataset.label}: ${fmt(it.raw,1)} %`}}},
+      scales:{x:{grid:{display:false},ticks:{color:m,font,maxTicksLimit:12,maxRotation:0}},
+        y:{min:0,grid:{color:g},ticks:{color:m,font,callback:v=>v+" %"},title:{display:true,text:"Probabilidad de ganar",color:m,font}}}},plugins:[etiquetas]});
+  const col=n=>{const i=C.findIndex(c=>c.nombre===n); return i>=0?POCOL[i]:"#888";};
+  document.getElementById("pocards").innerHTML=P.candidatos.slice(0,4).map(c=>
+    `<div style="--c:${col(c.nombre)}"><div class="nm">${c.nombre.toUpperCase()}</div><div class="pc">${fmt(c.prob,1)} %</div><div class="rg">${c.d1?`${c.d1>0?"▲ +":"▼ "}${fmt(c.d1,1)} pp en el día`:"sin cambios en el día"}</div></div>`).join("");
+  const otros=P.candidatos.slice(4).filter(c=>c.prob>=0.5).map(c=>`${c.nombre} ${fmt(c.prob,1)} %`).join(", ");
+  document.getElementById("npo").textContent=`Precio del contrato "sí" de cada candidato en el mercado de predicción Polymarket (punto medio entre compra y venta): 48 centavos equivale a 48 % de probabilidad. Elección: 24/10/2027. Volumen operado: USD ${fmt(P.volumen,0)}.${otros?` Resto: ${otros}.`:""} Ojo: Polymarket está bloqueado por la Justicia en Argentina; el tablero solo muestra sus precios públicos, que se consultan desde los servidores de GitHub.`;
+}
+document.querySelectorAll("[data-po]").forEach(b=>b.onclick=()=>{poPer=b.dataset.po;document.querySelectorAll("[data-po]").forEach(x=>x.setAttribute("aria-pressed",x===b));polymarket();});
+setTimeout(polymarket,0);
+
+// Probabilidad de default implícita: λ = spread/(1−recupero), PD(T) = 1 − e^(−λ·T)
+let c51, pdPer="todo", pdRec=null;
+function probDefault(){
+  const R=(D.historicos||{}).default, panel=document.getElementById("pdef");
+  if(!R||!R.riesgo.length){panel.style.display="none";return;}
+  const rec=pdRec??R.recovery??0.25;
+  const pd=(s,T)=>(1-Math.exp(-s/1e4/(1-rec)*T))*100;
+  const ult=R.riesgo[R.riesgo.length-1][0];
+  let desde="1990-01-01"; if(pdPer!=="todo"){const d=new Date(ult);d.setFullYear(d.getFullYear()-(+pdPer));desde=d.toISOString().slice(0,10);}
+  let S=R.riesgo.filter(x=>x[0]>=desde);
+  if(S.length>1500){const w={}; S.forEach(x=>{const d=new Date(x[0]); const k=x[0].slice(0,4)+"-"+Math.floor((d-new Date(x[0].slice(0,4)+"-01-01"))/864e5/7); w[k]=x;}); S=Object.values(w); S.push(R.riesgo[R.riesgo.length-1]); S=[...new Map(S.map(x=>[x[0],x])).values()].sort((a,b)=>a[0]<b[0]?-1:1);}  // semanal para la serie larga
+  const L=S.map(x=>x[0]);
+  const T=[[1,"#3a8ee6","1 año"],[5,"#00d26a","5 años"],[10,"#ffb000","10 años"]];
+  const m=css("--muted"), g=css("--line"), font={family:"IBM Plex Mono",size:11};
+  const ds=T.map(([t,c,n])=>({label:`PD ${n}`,data:S.map(x=>pd(x[1],t)),borderColor:c,borderWidth:t===1?1.6:2,pointRadius:0,tension:.05}));
+  const lab=ds.map((d,i)=>[i,d.data.length-1,`${fmt(d.data[d.data.length-1],1)}%`,T[i][1]]);
+  c51?.destroy();
+  c51=new Chart(document.getElementById("c51"),{type:"line",data:{labels:L.map(f=>pdPer==="1"?dmy(f).slice(0,5):pdPer==="5"?dmy(f).slice(3):f.slice(0,4)),datasets:ds},
+    options:{responsive:true,maintainAspectRatio:false,animation:false,interaction:{mode:"index",intersect:false},layout:{padding:{right:40}},
+      plugins:{legend:{labels:{color:m,boxWidth:12,font}},etiquetas:{lista:lab},tooltip:{callbacks:{title:it=>`${dmy(L[it[0].dataIndex])} · riesgo ${fmt(S[it[0].dataIndex][1],0)} pb`,label:it=>`${it.dataset.label}: ${fmt(it.raw,1)} %`}}},
+      scales:{x:{grid:{display:false},ticks:{color:m,font,maxTicksLimit:12,maxRotation:0}},
+        y:{min:0,max:100,grid:{color:g},ticks:{color:m,font,callback:v=>v+" %"},title:{display:true,text:"PD acumulada",color:m,font}}}},plugins:[etiquetas]});
+  const all=R.riesgo, u=all[all.length-1];
+  const hace=(()=>{const d=new Date(u[0]);d.setDate(d.getDate()-30);const k=d.toISOString().slice(0,10);return [...all].reverse().find(x=>x[0]<=k)||all[0];})();
+  document.getElementById("pdcards").innerHTML=T.map(([t,c,n])=>{const v=pd(u[1],t), dv=v-pd(hace[1],t);
+    return `<div style="--c:${c}"><div class="nm">${n.toUpperCase()}</div><div class="pc">${fmt(v,1)} %</div><div class="rg">${dv>0?"▲ +":"▼ "}${fmt(dv,1)} pp en 30 días</div></div>`;}).join("")+
+    `<div style="--c:#ddd"><div class="nm">RIESGO PAÍS · ${dmy(u[0])}</div><div class="pc">${fmt(u[1],0)} pb</div><div class="rg">${u[1]-hace[1]>0?"+":""}${fmt(u[1]-hace[1],0)} pb en 30 días</div></div>`;
+  document.getElementById("npd").textContent=`Probabilidad acumulada de que Argentina entre en default dentro de 1, 5 y 10 años, despejada del riesgo país con un riesgo de default constante: λ = spread / (1 − recupero) y PD(T) = 1 − e^(−λ·T). Con recupero de ${fmt(rec*100,0)} % por cada dólar. 25 % es la convención de los CDS de emergentes y se parece a lo que se recuperó en el canje de 2005; 40 % es el precio de los bonos en el estrés de 2019-20 y 55 %, el valor del canje de 2020. Es una probabilidad "neutral al riesgo": incluye el premio que piden los inversores, así que exagera la probabilidad real. Mismo método que BondTerminal. Fuente: riesgo país de ArgentinaDatos y Ámbito; desde 1999.`;
+}
+document.querySelectorAll("[data-pd]").forEach(b=>b.onclick=()=>{pdPer=b.dataset.pd;document.querySelectorAll("[data-pd]").forEach(x=>x.setAttribute("aria-pressed",x===b));probDefault();});
+document.querySelectorAll("[data-rec]").forEach(b=>b.onclick=()=>{pdRec=+b.dataset.rec;document.querySelectorAll("[data-rec]").forEach(x=>x.setAttribute("aria-pressed",x===b));probDefault();});
+setTimeout(probDefault,0);
+
+// BT-SFS de BondTerminal contra spread
+let c52, sfsReg="todo", sfsEsc="lin";
+const SFSCOL={A:"#22c55e",BBB:"#3a8ee6",BB:"#ffb000",B:"#ff3b3b",CCC:"#c084fc",NR:"#888",DEF:"#888"};
+const SFSTOPE=750;
+const etiquetasSfs={id:"etiquetasSfs",afterDatasetsDraw(ch){const {ctx}=ch; ctx.save(); ctx.font='bold 10px "IBM Plex Mono",monospace'; ctx.textAlign="center";
+  ch.data.datasets.forEach((d,i)=>{ if(!d.puntos) return; const meta=ch.getDatasetMeta(i); meta.data.forEach((el,j)=>{const p=d.puntos[j]; if(!p) return;
+    ctx.fillStyle=p.cod==="AR"?"#fff":"#bbb";
+    if(p.fuera&&p.spread!=null&&p.spread<1){ ctx.fillText(`${p.cod} ${p.fuera}`,el.x,el.y-10); return; }
+    if(p.fuera){ ctx.fillText(p.cod,el.x,el.y-11); ctx.font='9px "IBM Plex Mono",monospace'; ctx.fillStyle="#999"; ctx.fillText(p.fuera,el.x,el.y+17); ctx.font='bold 10px "IBM Plex Mono",monospace'; return; }
+    ctx.fillText(p.cod,el.x,el.y-(p.cod==="AR"?11:9)); }); }); ctx.restore();}};
+function sfs(){
+  const S=(D.historicos||{}).sfs, panel=document.getElementById("psfs");
+  if(!S||!S.paises||!S.paises.length){panel.style.display="none";return;}
+  const V=S.paises.filter(p=>p.score!=null&&(sfsReg==="todo"||p.region===sfsReg));
+  const m=css("--muted"), g=css("--line"), font={family:"IBM Plex Mono",size:11};
+  const ds=[];
+  ["A","BBB","BB","B","CCC","NR"].forEach(cat=>{
+    const pts=V.filter(p=>p.cat===cat&&p.spread!=null&&p.spread<=SFSTOPE&&p.spread>=(sfsEsc==="log"?1:0));
+    if(pts.length) ds.push({label:cat,type:"scatter",data:pts.map(p=>({x:p.score,y:p.spread})),puntos:pts,backgroundColor:SFSCOL[cat],borderColor:pts.map(p=>p.cod==="AR"?"#fff":SFSCOL[cat]),borderWidth:pts.map(p=>p.cod==="AR"?2:0),pointRadius:pts.map(p=>p.cod==="AR"?8:5.5),pointHoverRadius:8});
+  });
+  const fuera=V.filter(p=>p.spread==null||p.spread>SFSTOPE||p.spread<(sfsEsc==="log"?1:0));
+  if(fuera.length) ds.push({label:"Fuera de escala / default",type:"scatter",data:fuera.map(p=>({x:p.score,y:p.spread!=null&&p.spread<1?(sfsEsc==="log"?10:0):SFSTOPE})),
+    puntos:fuera.map(p=>({...p,fuera:p.spread==null?"default":fmt(p.spread,0)})),pointStyle:"triangle",backgroundColor:"transparent",borderColor:fuera.map(p=>SFSCOL[p.cat]||"#888"),borderWidth:1.5,pointRadius:7});
+  const [a,b]=S.curva, xs=[]; for(let x=12;x<=84;x+=1) xs.push({x,y:Math.exp(a+b*x)});
+  ds.push({label:"Curva ajustada",type:"line",data:xs.filter(p=>p.y<=SFSTOPE),borderColor:"#ffb000",borderDash:[6,4],borderWidth:1.6,pointRadius:0,fill:false});
+  c52?.destroy();
+  c52=new Chart(document.getElementById("c52"),{data:{datasets:ds},
+    options:{responsive:true,maintainAspectRatio:false,animation:false,
+      plugins:{legend:{labels:{color:m,boxWidth:12,font}},tooltip:{filter:it=>!!it.dataset.puntos,callbacks:{label:it=>{const p=it.dataset.puntos[it.dataIndex];
+        return [`${p.nombre} (${p.rating||"sin calif."})`,`BT-SFS ${fmt(p.score,1)} · puesto ${p.rank}`,p.spread!=null?`Spread ${fmt(p.spread,0)} pb${p.residuo!=null?` · ${p.residuo>0?"+":""}${fmt(p.residuo,0)} pb vs la curva`:""}`:"En default: sin spread",p.bono?`Bono: ${p.bono}`:""].filter(Boolean);}}}},
+      scales:{x:{type:"linear",min:0,max:100,grid:{color:g},ticks:{color:m,font},title:{display:true,text:"← peores fundamentos · BT-SFS · mejores fundamentos →",color:m,font}},
+        y:sfsEsc==="log"?{type:"logarithmic",min:10,max:SFSTOPE+50,grid:{color:g},ticks:{color:m,font,callback:v=>[10,20,50,100,200,500].includes(v)?v:null},title:{display:true,text:"Spread (pb)",color:m,font}}
+          :{min:0,max:SFSTOPE+40,grid:{color:g},ticks:{color:m,font,stepSize:150,callback:v=>v%150===0?v:null},title:{display:true,text:"Spread (pb)",color:m,font}}}},plugins:[etiquetasSfs]});
+  const ar=S.paises.find(p=>p.cod==="AR");
+  if(ar){const fit=Math.exp(a+b*ar.score), n=S.paises.filter(p=>p.score!=null).length;
+    document.getElementById("sfscards").innerHTML=
+      `<div style="--c:#ff3b3b"><div class="nm">ARGENTINA · BT-SFS</div><div class="pc">${fmt(ar.score,1)}</div><div class="rg">puesto ${ar.rank} de ${n}</div></div>`+
+      `<div style="--c:#ddd"><div class="nm">SPREAD DEL BONO</div><div class="pc">${fmt(ar.spread,0)} pb</div><div class="rg">${ar.bono||""}</div></div>`+
+      `<div style="--c:#ffb000"><div class="nm">SPREAD SEGÚN FUNDAMENTOS</div><div class="pc">${fmt(fit,0)} pb</div><div class="rg">lo que da la curva para su puntaje</div></div>`+
+      `<div style="--c:${ar.spread-fit>0?"#ff3b3b":"#00d26a"}"><div class="nm">EXCESO SOBRE LA CURVA</div><div class="pc">${ar.spread-fit>0?"+":""}${fmt(ar.spread-fit,0)} pb</div><div class="rg">${ar.spread>fit?"paga más de lo que justifican sus números":"paga menos de lo que justifican sus números"}</div></div>`;}
+  document.getElementById("nsfs").textContent=`El BT-SFS ${S.version||""} de BondTerminal es un puntaje de 0 a 100 armado solo con datos públicos fiscales, externos, macro e institucionales; no usa precios de mercado. El eje vertical es el spread del bono soberano en dólares de referencia de cada país, al ${S.fecha?dmy(S.fecha):""}. La curva punteada es el spread que "corresponde" a cada puntaje (ajuste exponencial de BondTerminal): los países arriba de la curva pagan más de lo que justifican sus fundamentos. Colores por calificación crediticia. Los triángulos arriba están fuera de escala (más de ${SFSTOPE} pb) o en default. Fuente: bondterminal.com.`;
+}
+document.querySelectorAll("[data-sr]").forEach(b=>b.onclick=()=>{sfsReg=b.dataset.sr;document.querySelectorAll("[data-sr]").forEach(x=>x.setAttribute("aria-pressed",x===b));sfs();});
+document.querySelectorAll("[data-ss]").forEach(b=>b.onclick=()=>{sfsEsc=b.dataset.ss;document.querySelectorAll("[data-ss]").forEach(x=>x.setAttribute("aria-pressed",x===b));sfs();});
+setTimeout(sfs,0);
 
 // Mora del crédito
 let c28, moAnios=2;
@@ -4660,7 +4918,7 @@ function render(){
 
 }
 document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{mode=b.dataset.mode;document.querySelectorAll("[data-mode]").forEach(x=>x.setAttribute("aria-pressed",x===b));render();});
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();});
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();polymarket();probDefault();sfs();});
 render();
 function avisos(){const A=D.avisos||[], el=document.getElementById("avisos"); el.innerHTML=A.length?`<section class="panel" style="border-color:var(--bad)"><div class="k" style="color:var(--bad)">Avisos de la última actualización</div><ul class="n" style="margin:6px 0 0;padding-left:18px">${A.map(a=>`<li>${a.replace(/</g,"&lt;")}</li>`).join("")}</ul></section>`:"";}
 avisos();
@@ -4693,7 +4951,7 @@ document.addEventListener("keydown",e=>{ if(e.target.tagName==="SELECT"||e.targe
 })();
 (function reloj(){const el=document.getElementById("clk"); const f=()=>{el.textContent=new Date().toLocaleString("es-AR",{day:"2-digit",month:"2-digit",year:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false})+" ART";}; f(); setInterval(f,30000);})();
 // Redibuja cuando termina de cargar la tipografía, para que las etiquetas midan bien
-if(document.fonts&&document.fonts.ready) document.fonts.ready.then(()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();});
+if(document.fonts&&document.fonts.ready) document.fonts.ready.then(()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();polymarket();probDefault();sfs();});
 // Recarga la página cada 10 minutos para tomar la última versión generada
 // Recarga salteando la caché del navegador (agrega ?t=… al link)
 const recargar=()=>location.replace(location.pathname+"?t="+Date.now()+location.hash);
