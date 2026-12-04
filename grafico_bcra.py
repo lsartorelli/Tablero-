@@ -2873,6 +2873,11 @@ tbody tr:nth-child(even) td{background:#0d0d0d}
 footer{color:#555;font-size:10.5px;margin-top:6px}
 select.nm{background:#000!important;color:var(--amb)!important;border:1px solid #444!important;border-radius:0!important;font:600 11px "IBM Plex Mono",monospace!important}
 [data-sec].oculto{display:none!important}
+#ind>div.enlace,#dol>div.enlace{cursor:pointer;transition:transform .12s,box-shadow .12s}
+#ind>div.enlace:hover,#dol>div.enlace:hover,#ind>div.enlace:focus-visible,#dol>div.enlace:focus-visible{transform:translateY(-2px);box-shadow:0 0 0 1px var(--a,#ffb000),0 6px 16px rgba(0,0,0,.5);outline:none}
+#ind>div.enlace .k::after,#dol>div.enlace .k::after{content:" ↗";opacity:.45}
+@keyframes destello{0%{box-shadow:0 0 0 2px #ffb000,0 0 24px rgba(255,176,0,.55)}100%{box-shadow:0 0 0 0 transparent}}
+section.panel.destacado{animation:destello 1.6s ease-out}
 table.mon td.c{text-align:center;font-weight:600;border-radius:3px}
 table.mon td.c span{display:inline-block;min-width:64px;padding:3px 6px;border-radius:3px}
 table.mon .tag{display:inline-block;padding:3px 10px;border-radius:12px;font-size:11px;font-weight:700;color:#000;white-space:nowrap}
@@ -4923,6 +4928,42 @@ function verTab(t){
   window.scrollTo(0,0);
 }
 document.querySelectorAll("#fk button").forEach(b=>b.onclick=()=>{verTab(b.dataset.tab); history.replaceState(null,"",b.dataset.tab==="todo"?location.pathname:"#"+b.dataset.tab);});
+
+// Tarjetas de resumen: un clic lleva al gráfico principal de ese tema
+const DESTINOS=[
+  [/compra bcra del d/i,"Compras por rueda"], [/^compras de /i,"Compras del BCRA por mes"],
+  [/reservas/i,"Reservas internacionales brutas"], [/riesgo pa/i,"#preel"],
+  [/d[oó]lar minorista|mayorista|bandas?/i,"Bandas cambiarias"],
+  [/ipc/i,"#pinf"], [/brecha/i,"Brecha CCL / MEP"]];
+function panelDestino(titulo){
+  const d=(DESTINOS.find(([re])=>re.test(titulo))||[])[1]; if(!d) return null;
+  if(d.startsWith("#")) return document.querySelector(d);
+  return [...document.querySelectorAll(".wrap>section.panel")].find(p=>{const h=p.querySelector(".phead h2"); return h&&h.textContent.trim().startsWith(d);})||null;
+}
+function irAPanel(p){
+  const tab=p.dataset.sec.split(" ")[0], activa=document.querySelector('#fk button[aria-pressed="true"]');
+  const actual=activa?activa.dataset.tab:"todo";
+  if(p.classList.contains("oculto")||(actual!=="todo"&&!p.dataset.sec.split(" ").includes(actual))){
+    verTab(tab); history.replaceState(null,"","#"+tab); if(window.acomodarPaneles) acomodarPaneles();
+  }
+  setTimeout(()=>{p.scrollIntoView({behavior:"smooth",block:"start"}); p.classList.remove("destacado"); void p.offsetWidth; p.classList.add("destacado");},60);
+}
+function marcarTarjetas(){
+  document.querySelectorAll("#ind>div, #dol>div").forEach(c=>{
+    const k=c.querySelector(".k"); if(!k) return;
+    const p=panelDestino(k.textContent.trim());
+    c.classList.toggle("enlace",!!p);
+    if(p){c.setAttribute("role","link"); c.tabIndex=0; c.title="Ver el gráfico de "+(p.querySelector(".phead h2")||{}).textContent;}
+  });
+}
+["ind","dol"].forEach(id=>{const el=document.getElementById(id); if(!el) return;
+  const ir=e=>{ if(e.target.closest("select,input,button,a")) return; const c=e.target.closest("#"+id+">div.enlace"); if(!c) return;
+    const p=panelDestino(c.querySelector(".k").textContent.trim()); if(p) irAPanel(p); };
+  el.addEventListener("click",ir);
+  el.addEventListener("keydown",e=>{ if(e.key==="Enter") ir(e); });
+  new MutationObserver(marcarTarjetas).observe(el,{childList:true});
+});
+setTimeout(marcarTarjetas,0);
 document.addEventListener("keydown",e=>{ if(e.target.tagName==="SELECT"||e.target.tagName==="INPUT") return; const bs=[...document.querySelectorAll("#fk button")]; const n=e.key==="0"?10:+e.key; if(n>=1&&n<=bs.length) bs[n-1].click(); });
 {const h=location.hash.slice(1); if(h&&document.querySelector(`#fk button[data-tab="${h}"]`)) verTab(h);}
 // Cinta de cotizaciones
