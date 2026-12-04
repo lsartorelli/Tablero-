@@ -2,8 +2,11 @@ name: Actualizar tablero
 
 on:
   schedule:
-    - cron: "*/15 12-22 * * 1-5"   # cada 15 min de lunes a viernes, de 9 a 20 h (Argentina)
-    - cron: "0 */3 * * *"          # el resto del tiempo, cada 3 horas
+    # GitHub demora o saltea las ejecuciones programadas en horarios "redondos" (:00, :15, :30, :45), que son
+    # los que usa casi todo el mundo. Con minutos poco usados se cumplen bastante mejor.
+    - cron: "7,23,38,53 12-22 * * 1-5"   # ~cada 15 min de lunes a viernes, de 9 a 20 h (Argentina)
+    - cron: "41 1,4,7,10 * * *"          # de noche, cada 3 horas
+    - cron: "41 13,16,19,22 * * 0,6"     # fines de semana, cada 3 horas
   workflow_dispatch:                # botón "Run workflow", con carga opcional del dato del día
     inputs:
       fecha:
