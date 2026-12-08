@@ -1586,7 +1586,49 @@ SEED = [
 ]
 
 
+CACHE_DATOSGOB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache_datosgob.json")
+_cache_dg = None
+_dg_caido = []
+
+
+def _cache_datosgob():
+    global _cache_dg
+    if _cache_dg is None:
+        try:
+            with open(CACHE_DATOSGOB, encoding="utf-8") as f:
+                _cache_dg = json.load(f)
+        except Exception:
+            _cache_dg = {}
+    return _cache_dg
+
+
 def get_json(url, intentos=3):
+    """Como _get_json_red, pero la API de series de datos.gob.ar se guarda en cache_datosgob.json:
+    si un día esa API está caída (pasa seguido, error 521), se usa la última respuesta buena."""
+    if "apis.datos.gob.ar/series" not in url:
+        return _get_json_red(url, intentos)
+    c = _cache_datosgob()
+    try:
+        j = _get_json_red(url, intentos)
+    except Exception as e:
+        if url in c:
+            if not _dg_caido:
+                aviso(f"la API de series de datos.gob.ar no respondió ({e}); se usaron los últimos datos guardados "
+                      f"(del {c[url]['fecha']})")
+            _dg_caido.append(url)
+            return c[url]["json"]
+        raise
+    if c.get(url, {}).get("json") != j:
+        c[url] = {"fecha": dt.datetime.now().strftime("%d/%m/%Y"), "json": j}
+        try:
+            with open(CACHE_DATOSGOB, "w", encoding="utf-8") as f:
+                json.dump(c, f, ensure_ascii=False, separators=(",", ":"))
+        except Exception as e2:
+            print(f"Aviso: no se pudo guardar el caché de datos.gob.ar ({e2})")
+    return j
+
+
+def _get_json_red(url, intentos=3):
     """Descarga JSON; si el servidor da un error pasajero (5xx o corte), reintenta un par de veces."""
     import time
     for i in range(intentos):
