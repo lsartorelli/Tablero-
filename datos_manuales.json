@@ -140,5 +140,11 @@
     "compra": null,
     "reservas": null,
     "riesgo": 898.0
+  },
+  {
+    "fecha": "2026-12-09",
+    "compra": 65.0,
+    "reservas": 49322.0,
+    "riesgo": 916.0
   }
 ]
