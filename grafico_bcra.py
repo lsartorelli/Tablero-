@@ -1589,6 +1589,7 @@ SEED = [
 CACHE_DATOSGOB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache_datosgob.json")
 _cache_dg = None
 _dg_caido = []
+_dg_avisado = []
 
 
 def _cache_datosgob():
@@ -1609,10 +1610,22 @@ def get_json(url, intentos=3):
         return _get_json_red(url, intentos)
     c = _cache_datosgob()
     try:
-        j = _get_json_red(url, intentos)
+        if _dg_caido:  # si ya falló en esta corrida, no se espera de nuevo: directo al plan B
+            raise RuntimeError("la API ya había fallado en esta actualización")
+        j = _get_json_red(url, 1)
     except Exception as e:
+        try:  # plan B: los mismos datos en los CSV del catálogo (infra.datos.gob.ar), que suele seguir andando
+            j = _series_desde_csv(url)
+            if not _dg_avisado:
+                aviso(f"la API de series de datos.gob.ar no respondió ({e}); se usaron los CSV del catálogo de datos.gob.ar")
+                _dg_avisado.append(1)
+            _dg_caido.append(url)
+            return j
+        except Exception as e2:
+            print(f"Aviso: tampoco anduvo el plan B de datos.gob.ar ({e2})")
         if url in c:
-            if not _dg_caido:
+            if not _dg_avisado:
+                _dg_avisado.append(1)
                 aviso(f"la API de series de datos.gob.ar no respondió ({e}); se usaron los últimos datos guardados "
                       f"(del {c[url]['fecha']})")
             _dg_caido.append(url)
@@ -1626,6 +1639,43 @@ def get_json(url, intentos=3):
         except Exception as e2:
             print(f"Aviso: no se pudo guardar el caché de datos.gob.ar ({e2})")
     return j
+
+
+_catalogo_sspm, _csv_dg = None, {}
+
+
+def _series_desde_csv(url):
+    """Arma la misma respuesta que la API de series ({"data": [[fecha, v1, v2...]], "meta": [...]})
+    bajando los CSV de cada serie desde el catálogo de datos.gob.ar."""
+    import csv, io
+    global _catalogo_sspm
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    ids = q["ids"][0].split(",")
+    desde = q.get("start_date", [""])[0]
+    if _catalogo_sspm is None:
+        req = urllib.request.Request("https://infra.datos.gob.ar/catalog/sspm/data.json", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=90) as r:
+            cat = json.load(r)
+        _catalogo_sspm = {fl["id"]: (di["downloadURL"], fl["title"])
+                          for d in cat["dataset"] for di in d.get("distribution", [])
+                          for fl in di.get("field", []) if fl.get("id") and di.get("downloadURL")}
+    cols = []
+    for i in ids:
+        u, titulo = _catalogo_sspm[i]
+        if u not in _csv_dg:
+            req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=90) as r:
+                _csv_dg[u] = list(csv.DictReader(io.StringIO(r.read().decode("utf-8-sig"))))
+        serie = {}
+        for f in _csv_dg[u]:
+            v = (f.get(titulo) or "").strip()
+            serie[f["indice_tiempo"][:10]] = float(v) if v else None
+        cols.append(serie)
+    fechas = sorted({f for sr in cols for f in sr if f >= desde})
+    data = [[f] + [sr.get(f) for sr in cols] for f in fechas]
+    while data and all(v is None for v in data[0][1:]):
+        data.pop(0)
+    return {"data": data[-5000:], "meta": [{}] + [{"field": {"id": i}} for i in ids]}
 
 
 def _get_json_red(url, intentos=3):
