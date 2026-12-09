@@ -4974,13 +4974,19 @@ document.querySelectorAll("#fk button").forEach(b=>b.onclick=()=>{verTab(b.datas
 // Tarjetas de resumen: un clic lleva al gráfico principal de ese tema
 const DESTINOS=[
   [/compra bcra del d/i,"Compras por rueda"], [/^compras de /i,"Compras del BCRA por mes"],
-  [/reservas/i,"Reservas internacionales brutas"], [/riesgo pa/i,"#preel"],
+  [/reservas/i,"Reservas internacionales brutas"], [/riesgo pa/i,["#preel","Probabilidad de default implícita"]],
   [/d[oó]lar minorista|mayorista|bandas?/i,"Bandas cambiarias"],
   [/ipc/i,"#pinf"], [/brecha/i,"Brecha CCL / MEP"]];
 function panelDestino(titulo){
-  const d=(DESTINOS.find(([re])=>re.test(titulo))||[])[1]; if(!d) return null;
-  if(d.startsWith("#")) return document.querySelector(d);
-  return [...document.querySelectorAll(".wrap>section.panel")].find(p=>{const h=p.querySelector(".phead h2"); return h&&h.textContent.trim().startsWith(d);})||null;
+  let ds=(DESTINOS.find(([re])=>re.test(titulo))||[])[1]; if(!ds) return null;
+  if(!Array.isArray(ds)) ds=[ds];
+  const usable=p=>p&&p.style.display!=="none";   // un panel sin datos queda oculto: se pasa al siguiente destino
+  for(const d of ds){
+    const p=d.startsWith("#")?document.querySelector(d):
+      [...document.querySelectorAll(".wrap>section.panel")].find(p=>{const h=p.querySelector(".phead h2"); return h&&h.textContent.trim().startsWith(d);});
+    if(usable(p)) return p;
+  }
+  return null;
 }
 function irAPanel(p){
   const tab=p.dataset.sec.split(" ")[0], activa=document.querySelector('#fk button[aria-pressed="true"]');
