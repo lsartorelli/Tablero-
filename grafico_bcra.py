@@ -1421,7 +1421,7 @@ def merval_datos(hoy):
 
 
 POLY_EVENTO = "https://gamma-api.polymarket.com/events?slug=argentina-presidential-election-winner"
-POLY_HIST = "https://clob.polymarket.com/prices-history?market={tok}&interval=max&fidelity=1440"
+POLY_HIST = "https://data-api.polymarket.com/v2/prices-history?token_id={tok}&interval=max&bucket_seconds=86400&limit=1000"
 SFS_URL = "https://bondterminal.com/api/sovereign-signal"
 
 
@@ -1442,13 +1442,14 @@ def polymarket_elecciones():
     cands.sort(key=lambda c: -c["prob"])
     for c in cands[:5]:  # historia diaria de los cinco primeros
         try:
-            h = get_json(POLY_HIST.format(tok=c["tok"])).get("history", [])
+            h = get_json(POLY_HIST.format(tok=c["tok"])).get("data", [])
             serie = {}
             for x in h:
-                serie[dt.datetime.fromtimestamp(x["t"], dt.timezone.utc).date().isoformat()] = round(x["p"] * 100, 1)
-            c["serie"] = sorted(serie.items())
-        except Exception:
+                serie[dt.datetime.fromtimestamp(x["timestamp"], dt.timezone.utc).date().isoformat()] = round(x["price"] * 100, 1)
+            c["serie"] = sorted(serie.items())[2:]  # los dos primeros días del mercado son precios de apertura sin liquidez
+        except Exception as e:
             c["serie"] = []
+            aviso(f"Polymarket no devolvió la historia de {c['nombre']} ({e})")
     for c in cands:
         c.pop("tok", None)
     return {"candidatos": cands, "volumen": round(float(ev.get("volume") or 0)), "fecha_eleccion": "2027-10-24",
@@ -4048,12 +4049,14 @@ function polymarket(){
   const m=css("--muted"), g=css("--line"), font={family:"IBM Plex Mono",size:11};
   const ds=C.map((c,i)=>{const mp=Object.fromEntries(c.serie); let v=null;
     return {label:c.nombre,data:L.map(f=>{if(mp[f]!=null) v=mp[f]; return v;}),borderColor:POCOL[i],borderWidth:i<2?2.4:1.6,pointRadius:0,tension:.15,spanGaps:true};});
-  const lab=ds.map((d,i)=>[i,d.data.length-1,`${fmt(C[i].prob,1)}%`,POCOL[i]]);
+  const usados=[];  // etiqueta al final de la línea solo si no se pisa con otra (los valores igual están en las tarjetas)
+  const lab=ds.map((d,i)=>[i,d.data.length-1,`${fmt(C[i].prob,1)}%`,POCOL[i]]).filter((x,i)=>{
+    if(i>2||usados.some(u=>Math.abs(u-C[i].prob)<6)) return false; usados.push(C[i].prob); return true;});
   c50?.destroy();
   c50=new Chart(document.getElementById("c50"),{type:"line",data:{labels:L.map(f=>dmy(f).slice(0,5)),datasets:ds},
     options:{responsive:true,maintainAspectRatio:false,animation:false,interaction:{mode:"index",intersect:false},layout:{padding:{right:40}},
       plugins:{legend:{labels:{color:m,boxWidth:12,font}},etiquetas:{lista:lab},tooltip:{callbacks:{title:it=>dmy(L[it[0].dataIndex]),label:it=>it.raw==null?null:`${it.dataset.label}: ${fmt(it.raw,1)} %`}}},
-      scales:{x:{grid:{display:false},ticks:{color:m,font,maxTicksLimit:12,maxRotation:0}},
+      scales:{x:{grid:{display:false},ticks:{color:m,font,maxTicksLimit:innerWidth<700?5:12,maxRotation:0}},
         y:{min:0,grid:{color:g},ticks:{color:m,font,callback:v=>v+" %"},title:{display:true,text:"Probabilidad de ganar",color:m,font}}}},plugins:[etiquetas]});
   const col=n=>{const i=C.findIndex(c=>c.nombre===n); return i>=0?POCOL[i]:"#888";};
   document.getElementById("pocards").innerHTML=P.candidatos.slice(0,4).map(c=>
