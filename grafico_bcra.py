@@ -2917,10 +2917,7 @@ header select option{color:#fff;background:#000}
 .fk button:hover{background:#2a2a2a}
 @media (max-width:700px){.fk button{padding:8px 11px;font-size:13px;flex:1 1 auto}}
 .fk button b{color:var(--amb);margin-right:4px}
-.fk button[aria-pressed="true"]{background:var(--amb);color:#000}
-.fk a.fklink{background:#1c1c1c;color:#ddd;border:1px solid #2e2e2e;padding:8px 16px;font:600 14px "IBM Plex Mono",monospace;min-height:38px;text-decoration:none;display:inline-flex;align-items:center}
-.fk a.fklink:hover{background:#2a2a2a}.fk a.fklink b{color:var(--amb);margin-right:4px}
-@media (max-width:700px){.fk a.fklink{padding:8px 11px;font-size:13px;flex:1 1 auto}}.fk button[aria-pressed="true"] b{color:#000}
+.fk button[aria-pressed="true"]{background:var(--amb);color:#000}.fk button[aria-pressed="true"] b{color:#000}
 .tick{white-space:nowrap;overflow:hidden;margin:0 -8px;padding:5px 0;border-bottom:1px solid #222;background:#050505;color:#ccc;font-size:12px;position:relative}
 .tick-track{display:inline-flex;width:max-content;animation:cinta var(--dur,60s) linear infinite;will-change:transform}
 .tick-track>div{display:inline-flex;padding-left:10px}
@@ -3052,7 +3049,6 @@ details.nota>p{margin:4px 0 2px!important;padding:0!important;color:#9a9a9a!impo
     <button type="button" data-tab="ipc" aria-pressed="false"><b>8)</b>IPC</button>
     <button type="button" data-tab="actividad" aria-pressed="false"><b>9)</b>ACTIVIDAD</button>
     <button type="button" data-tab="brasil" aria-pressed="false"><b>0)</b>BRASIL</button>
-    <a class="fklink" href="congreso.html"><b>C)</b>CONGRESO</a>
   </nav>
   <div class="tick" id="tick"></div>
   <p class="status" id="status"></p>
