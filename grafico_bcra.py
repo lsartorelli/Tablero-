@@ -1122,10 +1122,10 @@ def indicadores_extra():
     except Exception as e:
         av.append(f"balanza energética ({e})")
     try:
-        d = series_ds(["148.3_IREGULANAL_DICI_M_22", "148.3_INUCLEONAL_DICI_M_19"], "2019-12-01")
-        r, n = d["148.3_IREGULANAL_DICI_M_22"], d["148.3_INUCLEONAL_DICI_M_19"]
-        b = r["2019-12"] / n["2019-12"]
-        out["regulados"] = [[k, round((r[k] / n[k] / b - 1) * 100, 1)] for k in sorted(r) if k in n]
+        d = series_ds(["148.3_IREGULANAL_DICI_M_22", "148.3_INIVELNAL_DICI_M_26"], "2016-12-01")
+        r, n = d["148.3_IREGULANAL_DICI_M_22"], d["148.3_INIVELNAL_DICI_M_26"]
+        b = r["2019-06"] / n["2019-06"]   # jun-19 = 1, como el gráfico de Econométrica
+        out["regulados"] = [[k, round(r[k] / n[k] / b, 3)] for k in sorted(r) if k in n]
     except Exception as e:
         av.append(f"precios regulados ({e})")
     try:
@@ -3443,7 +3443,7 @@ details.nota>p{margin:4px 0 2px!important;padding:0!important;color:#9a9a9a!impo
 
   <section data-sec="ipc" class="panel" id="preg">
     <div class="phead"><h2 id="pregt"></h2></div>
-    <div class="chartbox" style="height:320px"><canvas id="c41" aria-label="Precios regulados contra IPC núcleo"></canvas></div>
+    <div class="chartbox" style="height:320px"><canvas id="c41" aria-label="Ratio precios regulados sobre IPC general, base junio 2019"></canvas></div>
     <p class="n" id="pregn" style="margin:8px 0 0"></p>
   </section>
 
@@ -4458,12 +4458,32 @@ function panelesExtra(){
         scales:{x:{grid:{display:false},ticks:{color:m,font,maxTicksLimit:14,maxRotation:0}},y:{grid:{color:g},ticks:{color:m,font,callback:v=>fmt(v,0)}}}},plugins:[etiquetas]});
     txt("pbal",`Balanza comercial energética (suma de 12 meses, millones de USD) · a ${mesCorto(B[iU][0])}`,`Exportaciones de combustibles y energía menos importaciones de combustibles y lubricantes (INDEC, intercambio comercial). Récord actual: USD ${fmt(V[iU],0)} M en 12 meses; mínimo USD ${fmt(V[iMn],0)} M en ${mesCorto(B[iMn][0])}. Fuente: INDEC vía datos.gob.ar.`);
   } else ocultar("pbal");
-  // 5) Regulados vs núcleo
-  if(H.regulados){const R=H.regulados, V=R.map(x=>x[1]), iU=V.length-1, iMn=V.indexOf(Math.min(...V));
-    nuevo("c41",{type:"line",data:{labels:R.map(x=>mesCorto(x[0])),datasets:[{label:"Regulados vs núcleo",data:V,borderColor:"#e08cff",borderWidth:2.8,pointRadius:0,tension:.2}]},
-      options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},etiquetas:{lista:[[0,iU,fmt(V[iU],1)+"%","#e08cff"],[0,iMn,fmt(V[iMn],1)+"%","#ff3b3b",false]]},tooltip:{callbacks:{label:it=>`${fmt(it.raw,1)} %`}}},
-        scales:{x:{grid:{display:false},ticks:{color:m,font,maxTicksLimit:12,maxRotation:0}},y:{grid:{color:g},ticks:{color:m,font,callback:v=>v+" %"}}}},plugins:[etiquetas]});
-    txt("preg",`Corrección de precios regulados: regulados contra IPC núcleo (dic-19 = 0) · a ${mesCorto(R[iU][0])}`,`Cuánto más baratos (negativo) están los precios regulados (tarifas, transporte, combustibles, prepagas, etc.) respecto de la inflación núcleo desde diciembre 2019. Mínimo: ${fmt(V[iMn],1)} % en ${mesCorto(R[iMn][0])}; hoy ${fmt(V[iU],1)} %: falta ese tramo para volver a los precios relativos de 2019. Fuente: INDEC vía datos.gob.ar.`);
+  // 5) Ratio precios regulados / IPC, con proyección de cuándo vuelve a jun-19 = 1
+  if(H.regulados){const R=H.regulados, V=R.map(x=>x[1]), iU=V.length-1,
+      iMx=V.indexOf(Math.max(...V)), iMn=V.indexOf(Math.min(...V));
+    const sumaMes=(k,n)=>{let [y,m]=k.split("-").map(Number); m+=n; y+=Math.floor((m-1)/12); m=((m-1)%12+12)%12+1; return `${y}-${String(m).padStart(2,"0")}`;};
+    // ritmo mensual promedio del ratio en los últimos n meses y meses que faltan para llegar a 1 a ese ritmo
+    const ritmo=n=>iU>=n?Math.pow(V[iU]/V[iU-n],1/n)-1:null;
+    const faltan=g=>g>0&&V[iU]<1?Math.ceil(Math.log(1/V[iU])/Math.log(1+g)):null;
+    const esc=[[6,ritmo(6)],[12,ritmo(12)],[24,ritmo(24)]].map(([n,g])=>({n,g,m:faltan(g)}));
+    const base=esc[1], llega=base.m&&base.m<=72?sumaMes(R[iU][0],base.m):null;
+    const keys=R.map(x=>x[0].slice(0,7)); let proy=null;
+    if(llega){for(let i=1;i<=base.m;i++) keys.push(sumaMes(R[iU][0],i));
+      proy=keys.map((k,i)=>i<iU?null:Math.min(1,V[iU]*Math.pow(1+base.g,i-iU)));}
+    const lab=[[0,iMx,`${mesCorto(R[iMx][0])}: ${fmt(V[iMx],2)}`,"#9ad"],[0,iMn,`${mesCorto(R[iMn][0])}: ${fmt(V[iMn],2)}`,"#ff3b3b",false],[0,iU,fmt(V[iU],2),"#5fb3ff",false]];
+    if(llega) lab.push([2,keys.length-1,`≈ ${mesCorto(llega)}`,"#ffb000"]);
+    nuevo("c41",{type:"line",data:{labels:keys.map(mesCorto),datasets:[
+        {label:"Regulados / IPC",data:V,borderColor:"#5fb3ff",borderWidth:2.8,pointRadius:0,tension:.2},
+        {label:"Nivel de jun-19",data:keys.map(()=>1),borderColor:"#777",borderDash:[5,4],borderWidth:1.2,pointRadius:0},
+        ...(proy?[{label:"Proyección al ritmo de los últimos 12 meses",data:proy,borderColor:"#ffb000",borderDash:[6,4],borderWidth:2,pointRadius:0}]:[])]},
+      options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},etiquetas:{lista:lab},
+          lineasVert:{marcas:PRESIDENTES.map(([k,n])=>[keys.indexOf(k),n]).filter(x=>x[0]>0)},
+          tooltip:{filter:it=>it.raw!=null,callbacks:{label:it=>it.datasetIndex===1?"Nivel de jun-19: 1,00":`${it.datasetIndex===2?"Proyección":"Regulados / IPC"}: ${fmt(it.raw,3)}`}}},
+        scales:{x:{grid:{display:false},ticks:{color:m,font,maxTicksLimit:innerWidth<700?5:12,maxRotation:0}},
+          y:{grid:{color:g},ticks:{color:m,font,callback:v=>fmt(v,2)}}}},plugins:[etiquetas,lineasVert]});
+    const falta=(1/V[iU]-1)*100;
+    const txtEsc=esc.filter(e=>e.m).map(e=>`al ritmo de los últimos ${e.n} meses (${fmt(e.g*100,2)} % por mes) llegaría en ${mesCorto(sumaMes(R[iU][0],e.m))}`).join("; ");
+    txt("preg",`Ratio precios regulados / IPC (jun-19 = 1) · a ${mesCorto(R[iU][0])}${llega?` · recomposición ≈ ${mesCorto(llega)}`:""}`,`Precios regulados (tarifas de luz, gas y agua, transporte, combustibles, prepagas, educación, telefonía, etc.) divididos por el IPC general, ambos nacionales. Por debajo de 1 están atrasados respecto de junio 2019. Mínimo: ${fmt(V[iMn],2)} en ${mesCorto(R[iMn][0])}; hoy ${fmt(V[iU],2)}: ${falta>0?`les falta subir ${fmt(falta,1)} % por encima de la inflación para volver al nivel de jun-19`:`ya están por encima del nivel de jun-19`}. ${txtEsc?`Proyección (línea ámbar, supone que el ratio sigue subiendo al ritmo reciente; no es un pronóstico oficial): ${txtEsc}.`:""} Fuente: INDEC vía datos.gob.ar.`);
   } else ocultar("preg");
   // 6) Resultado fiscal
   if(H.fiscal&&H.fiscal.anual.length){const A=[...H.fiscal.anual], mv=H.fiscal.movil; if(mv) A.push([`12m a ${mesCorto(mv[0])}`,mv[1],mv[2]]);
