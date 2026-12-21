@@ -2885,7 +2885,7 @@ h2{margin:0;font:600 17px Archivo,sans-serif}
 .seg{display:inline-flex;border:1px solid var(--line);border-radius:999px;overflow:hidden;background:var(--panel2)}
 .seg button{border:0;border-radius:999px;padding:6px 14px;background:transparent;color:var(--muted)}
 .seg button[aria-pressed="true"]{background:linear-gradient(110deg,var(--hdr1),var(--hdr2));color:#fff}
-.chartbox{position:relative;height:380px}.chartbox.sm{height:230px}
+.chartbox{position:relative;height:380px}.zbtn{position:absolute;top:2px;right:4px;z-index:3;background:#1a1300;color:#ffb000;border:1px solid #ffb000;font:600 11px "IBM Plex Mono",monospace;padding:3px 8px;cursor:pointer}.zbtn:hover{background:#ffb000;color:#000}.ztip{color:#777;font-size:11px;margin:2px 0 6px}.ztip b{color:#ffb000;font-weight:600}canvas{cursor:crosshair}.chartbox.sm{height:230px}
 .tablewrap{overflow-x:auto}
 table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
 th,td{padding:7px 10px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
@@ -3053,6 +3053,7 @@ details.nota>p{margin:4px 0 2px!important;padding:0!important;color:#9a9a9a!impo
   </nav>
   <div class="tick" id="tick"></div>
   <p class="status" id="status"></p>
+  <p class="ztip">Tip: arrastrá sobre cualquier gráfico para ampliar un tramo; doble clic o <b>↺ Ver todo</b> para volver.</p>
   <section data-sec="resumen" class="ind" id="ind" aria-label="Indicadores del día"></section>
   <section data-sec="resumen fx" class="dol" id="dol" aria-label="Dólar, bandas y brecha"></section>
   <section data-sec="resumen compras" class="cmp" id="cmp" aria-live="polite"></section>
@@ -3530,6 +3531,55 @@ const D = /*__DATOS__*/null;
     Chart.defaults.plugins.legend.labels.usePointStyle=true; Chart.defaults.plugins.legend.labels.pointStyleWidth=14;
     Chart.defaults.elements.point.hoverRadius=5; Chart.defaults.elements.line.borderCapStyle="round"; Chart.defaults.elements.line.borderJoinStyle="round";
     Chart.defaults.elements.bar.borderRadius=2;
+    // Zoom por selección: arrastrar sobre cualquier gráfico marca un tramo y lo amplía (el eje Y se reajusta
+    // a lo visible). Doble clic o el botón "↺ Ver todo" vuelve a la vista completa.
+    const zoomVolver=ch=>{const z=ch.$zs; if(!z||!z.orig) return;
+      const S=ch.config.options.scales; S.x.min=z.orig.x.min; S.x.max=z.orig.x.max;
+      Object.entries(z.orig.y).forEach(([id,v])=>{S[id].min=v.min; S[id].max=v.max;});
+      z.orig=null; z.btn?.remove(); z.btn=null; ch.update("none");};
+    const zoomAplicar=(ch,pa,pb)=>{const x=ch.scales.x, z=ch.$zs; if(!x) return;
+      let lo=x.getValueForPixel(pa), hi=x.getValueForPixel(pb);
+      if(x.type==="category"){lo=Math.round(lo); hi=Math.round(hi); if(hi-lo<2) return;}
+      const O=ch.config.options, S=O.scales||(O.scales={}); S.x=S.x||{};   // opciones originales (no el proxy resuelto)
+      if(!z.orig) z.orig={x:{min:S.x.min,max:S.x.max},y:{}};
+      S.x.min=lo; S.x.max=hi;
+      Object.values(ch.scales).filter(sc=>sc.axis==="y"&&!sc.options.stacked).forEach(sc=>{
+        const o=S[sc.id]||(S[sc.id]={});
+        if(!(sc.id in z.orig.y)) z.orig.y[sc.id]={min:o.min,max:o.max};
+        let mn=Infinity, mx=-Infinity, barra=false;
+        ch.data.datasets.forEach((d,i)=>{ if(!ch.isDatasetVisible(i)||(d.yAxisID||"y")!==sc.id) return;
+          const vals=d.data.map(v=>v&&typeof v==="object"?v.y:v).filter(v=>v!=null&&isFinite(v));
+          if(new Set(vals).size<=2) return;            // líneas de referencia (promedio, mediana): no estiran la escala
+          if((d.type||ch.config.type)==="bar") barra=true;
+          d.data.forEach((v,j)=>{let xv=j, yv=v; if(v&&typeof v==="object"){if(typeof v.x==="number") xv=v.x; yv=v.y;}
+            if(yv==null||!isFinite(yv)||xv<lo||xv>hi) return; mn=Math.min(mn,yv); mx=Math.max(mx,yv);});});
+        if(!isFinite(mn)) return;
+        if(barra){mn=Math.min(mn,0); mx=Math.max(mx,0);}
+        if(sc.type==="logarithmic"){o.min=mn*0.9; o.max=mx*1.1; return;}
+        const r=(mx-mn)||Math.abs(mx)*0.1||1, p10=Math.pow(10,Math.floor(Math.log10(r/5))),
+          paso=[1,2,2.5,5,10].map(k=>k*p10).find(k=>r/k<=6)||10*p10;   // límites redondos para que el eje quede prolijo
+        o.min=barra&&mn===0?0:Math.floor((mn-r*0.04)/paso)*paso; o.max=Math.ceil((mx+r*0.04)/paso)*paso;});
+      ch.update("none");
+      if(!z.btn){const box=ch.canvas.parentNode; if(getComputedStyle(box).position==="static") box.style.position="relative";
+        const bt=document.createElement("button"); bt.type="button"; bt.className="zbtn"; bt.textContent="↺ Ver todo";
+        bt.onclick=()=>zoomVolver(ch); box.appendChild(bt); z.btn=bt;}};
+    Chart.register({id:"zoomSel",
+      afterInit(ch){if(ch.config.options.indexAxis==="y") return;   // barras horizontales (rankings): sin zoom
+        const cv=ch.canvas, z=ch.$zs={a:null,b:null,on:false}; cv.style.touchAction="pan-y";
+        const px=e=>{const r=cv.getBoundingClientRect(), p=e.touches?(e.touches[0]||e.changedTouches[0]):e; return p.clientX-r.left;};
+        const down=e=>{if(e.button>0||(e.touches&&e.touches.length>1)) return; const x=px(e), A=ch.chartArea; if(!A||x<A.left||x>A.right) return; z.a=z.b=x; z.on=true;};
+        const move=e=>{if(!z.on||!ch.canvas) return; const A=ch.chartArea; z.b=Math.max(A.left,Math.min(A.right,px(e)));
+          if(Math.abs(z.b-z.a)>6){ch.draw(); if(e.touches&&e.cancelable) e.preventDefault();}};
+        const up=()=>{if(!z.on||!ch.canvas) return; z.on=false; const a=Math.min(z.a,z.b), b=Math.max(z.a,z.b); z.a=z.b=null; ch.draw(); if(b-a>14) zoomAplicar(ch,a,b);};
+        const cancel=()=>{z.on=false; z.a=z.b=null; ch.draw();};
+        const dbl=()=>zoomVolver(ch), L=[[cv,"mousedown",down],[window,"mousemove",move],[window,"mouseup",up],
+          [cv,"touchstart",down,{passive:true}],[cv,"touchmove",move,{passive:false}],[cv,"touchend",up],[cv,"touchcancel",cancel],[cv,"dblclick",dbl]];
+        L.forEach(([t,ev,f,o])=>t.addEventListener(ev,f,o));
+        z.limpiar=()=>L.forEach(([t,ev,f])=>t.removeEventListener(ev,f));},   // al recrear el gráfico no quedan escuchas viejas
+      afterDestroy(ch){ch.$zs?.limpiar?.(); ch.$zs?.btn?.remove();},
+      afterDraw(ch){const z=ch.$zs; if(!z||z.a==null||Math.abs(z.b-z.a)<=6) return; const {ctx,chartArea:A}=ch;
+        const x=Math.min(z.a,z.b), w=Math.abs(z.b-z.a); ctx.save(); ctx.fillStyle="rgba(255,176,0,.14)"; ctx.fillRect(x,A.top,w,A.bottom-A.top);
+        ctx.strokeStyle="#ffb000"; ctx.setLineDash([4,3]); ctx.strokeRect(x+.5,A.top+.5,w-1,A.bottom-A.top-1); ctx.restore();}});
     Chart.defaults.scale.grid.color="rgba(255,255,255,.06)";
   }
 })();
@@ -3808,7 +3858,7 @@ inflacion();
 const PRESIDENTES=[["2002-01","DUHALDE"],["2003-05","N. KIRCHNER"],["2007-12","C. FERNÁNDEZ"],["2015-12","MACRI"],["2019-12","A. FERNÁNDEZ"],["2023-12","MILEI"]];
 const lineasVert={id:"lineasVert",afterDatasetsDraw(ch,_,o){const L=o&&o.marcas; if(!L) return; const {ctx,chartArea:a,scales:{x}}=ch;
   ctx.save(); ctx.font='10px "IBM Plex Mono",monospace'; ctx.textAlign="left";
-  L.forEach(([idx,txt])=>{ if(idx<0) return; const px=x.getPixelForValue(idx); ctx.strokeStyle="#b36b00"; ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(px,a.top); ctx.lineTo(px,a.bottom); ctx.stroke();
+  L.forEach(([idx,txt])=>{ if(idx<0) return; const px=x.getPixelForValue(idx); if(px<a.left-1||px>a.right+1) return; ctx.strokeStyle="#b36b00"; ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(px,a.top); ctx.lineTo(px,a.bottom); ctx.stroke();
     ctx.fillStyle="#ffb000"; ctx.fillText(txt,px+3,a.top+10); }); ctx.restore();}};
 const mesCorto=k=>{const[y,m]=k.split("-");return MESES[+m-1].slice(0,3)+"-"+y.slice(2);};
 let c11,c12;
@@ -3994,7 +4044,7 @@ setTimeout(salarioMandatos,0);
 
 // Etiquetas sobre puntos elegidos: options.plugins.etiquetas = [[datasetIndex, pointIndex, texto, color]]
 const etiquetas={id:"etiquetas",afterDatasetsDraw(ch,_,o){const L=o&&o.lista; if(!L) return; const {ctx}=ch; ctx.save(); ctx.font='bold 11px "IBM Plex Mono",monospace';
-  L.forEach(([di,pi,txt,col,arriba])=>{const meta=ch.getDatasetMeta(di); const pt=meta&&meta.data[pi]; if(!pt||meta.hidden) return;
+  L.forEach(([di,pi,txt,col,arriba])=>{const meta=ch.getDatasetMeta(di); const pt=meta&&meta.data[pi]; if(!pt||meta.hidden||pt.x<ch.chartArea.left-1||pt.x>ch.chartArea.right+1) return;
     const w=ctx.measureText(txt).width+8, x=Math.min(Math.max(pt.x-w/2,ch.chartArea.left),ch.chartArea.right-w), y=arriba===false?pt.y+8:pt.y-24;
     if(o.simple){ctx.font='10px "IBM Plex Mono",monospace'; ctx.fillStyle=col; ctx.textAlign="center"; ctx.fillText(txt,pt.x,arriba===false?pt.y+15:pt.y-8); return;}
     ctx.fillStyle="rgba(0,0,0,.75)"; ctx.fillRect(x,y,w,16); ctx.strokeStyle=col; ctx.strokeRect(x,y,w,16); ctx.fillStyle=col; ctx.textAlign="left"; ctx.fillText(txt,x+4,y+12);}); ctx.restore();}};
@@ -4105,7 +4155,7 @@ let c52, sfsReg="todo", sfsEsc="lin";
 const SFSCOL={A:"#22c55e",BBB:"#3a8ee6",BB:"#ffb000",B:"#ff3b3b",CCC:"#c084fc",NR:"#888",DEF:"#888"};
 const SFSTOPE=750;
 const etiquetasSfs={id:"etiquetasSfs",afterDatasetsDraw(ch){const {ctx}=ch; ctx.save(); ctx.font='bold 10px "IBM Plex Mono",monospace'; ctx.textAlign="center";
-  ch.data.datasets.forEach((d,i)=>{ if(!d.puntos) return; const meta=ch.getDatasetMeta(i); meta.data.forEach((el,j)=>{const p=d.puntos[j]; if(!p) return;
+  ch.data.datasets.forEach((d,i)=>{ if(!d.puntos) return; const meta=ch.getDatasetMeta(i); meta.data.forEach((el,j)=>{const p=d.puntos[j], A=ch.chartArea; if(!p||el.x<A.left||el.x>A.right||el.y<A.top-12||el.y>A.bottom) return;
     ctx.fillStyle=p.cod==="AR"?"#fff":"#bbb";
     if(p.fuera&&p.spread!=null&&p.spread<1){ ctx.fillText(`${p.cod} ${p.fuera}`,el.x,el.y-10); return; }
     if(p.fuera){ ctx.fillText(p.cod,el.x,el.y-11); ctx.font='9px "IBM Plex Mono",monospace'; ctx.fillStyle="#999"; ctx.fillText(p.fuera,el.x,el.y+17); ctx.font='bold 10px "IBM Plex Mono",monospace'; return; }
@@ -4686,7 +4736,7 @@ function brasilRes(){
     options:{responsive:true,maintainAspectRatio:false,animation:false,interaction:{mode:"index",intersect:false},
       plugins:{legend:{labels:{color:m,boxWidth:12,font}},tooltip:{callbacks:{title:it=>dmy(L[it[0].dataIndex]),
         label:it=>it.raw==null?null:it.datasetIndex===0?`Reservas: USD ${fmt(it.raw,1)} mil M`:`Dólar: R$ ${fmt(it.raw,4)}`}}},
-      scales:{x:{grid:{display:false},ticks:{color:m,font,maxRotation:0,autoSkip:false,callback:(v,i)=>{const f=L[i],p=L[i-1];return p&&f.slice(0,7)!==p.slice(0,7)&&["01","07"].includes(f.slice(5,7))?f.slice(5,7)==="01"?f.slice(0,4):"jul":null;}}},
+      scales:{x:{grid:{display:false},ticks:{color:m,font,maxRotation:0,autoSkip:false,callback:v=>{const f=L[v],p=L[v-1];return p&&f.slice(0,7)!==p.slice(0,7)&&["01","07"].includes(f.slice(5,7))?f.slice(5,7)==="01"?f.slice(0,4):"jul":null;}}},
         y:{grid:{color:g},ticks:{color:m,font},title:{display:true,text:"USD mil millones",color:m,font}},
         y2:{position:"right",grid:{display:false},ticks:{color:"#5fd3e6",font,callback:v=>"R$ "+fmt(v,2)}}}}});
   document.getElementById("nbr").textContent=`Reservas internacionales totales de Brasil (diarias) y dólar oficial PTAX de venta. Un real más débil (dólar más alto) abarata a Brasil frente a la Argentina: se refleja en los gráficos de real a precios de hoy y MEP real de esta pestaña. Fuente: Banco Central do Brasil (series SGS 13621 y 1).`;
@@ -4728,7 +4778,7 @@ function realBrasil(){
     options:{responsive:true,maintainAspectRatio:false,animation:false,interaction:{mode:"index",intersect:false},
       plugins:{legend:{labels:{color:m,boxWidth:12,font,filter:it=>!it.text.startsWith("_")}},
         tooltip:{filter:it=>it.datasetIndex===0,callbacks:{title:it=>dmy(L[it[0].dataIndex]),label:it=>`Real: $ ${fmt(it.raw,0)}`}}},
-      scales:{x:{grid:{display:false},ticks:{color:m,font,maxRotation:0,autoSkip:false,callback:(v,i)=>{const f=L[i],p=L[i-1];return p&&f.slice(0,4)!==p.slice(0,4)&&(rbAnios||+f.slice(0,4)%2===0)?f.slice(0,4):null;}}},
+      scales:{x:{grid:{display:false},ticks:{color:m,font,maxRotation:0,autoSkip:false,callback:v=>{const f=L[v],p=L[v-1];return p&&f.slice(0,4)!==p.slice(0,4)&&(rbAnios||+f.slice(0,4)%2===0)?f.slice(0,4):null;}}},
         y:{grid:{color:g},ticks:{color:m,font,callback:v=>"$ "+fmt(v)}}}}});
   document.getElementById("nreal").textContent=`Cuánto costaría hoy, en pesos, un real brasileño de cada fecha si se mantuviera el mismo tipo de cambio real bilateral con Brasil. Las estadísticas se calculan sobre el período elegido: debajo del percentil 25 el real está barato contra su historia, arriba del 75, caro. La mediana es menos sensible que el promedio a los picos de las crisis (2002, 2013, 2023). Durante los cepos (2011-2015 y 2019 en adelante) se usa el dólar MEP o el CCL en lugar del oficial; entre nov-2011 y dic-2012 no hay datos de mercado y se usa el oficial. El ITCRB del BCRA llega al ${dmy(R.ult_itcrb)}; los días posteriores usan el precio del real en pesos. Fuentes: BCRA, ArgentinaDatos, Banco Central Europeo (Frankfurter).`;
 }
@@ -4802,10 +4852,10 @@ const GOBIERNOS=[["CRISTINA KIRCHNER","2007-12-10","2015-12-09","#3a8ee6"],["MAU
   ["ALBERTO FERNÁNDEZ","2019-12-10","2023-12-09","#00d26a"],["JAVIER MILEI","2023-12-10","2099-12-31","#b388ff"]];
 const fondosGob={id:"fondosGob",beforeDatasetsDraw(ch,_,o){const {ctx,chartArea:a,scales:{x}}=ch; const R=o.rangos||[];
   ctx.save(); R.forEach(([i0,i1,col,nom])=>{const x0=Math.max(x.getPixelForValue(i0),a.left),x1=Math.min(x.getPixelForValue(i1),a.right);
-    ctx.fillStyle=col+"14"; ctx.fillRect(x0,a.top,x1-x0,a.bottom-a.top); ctx.fillStyle=col; ctx.font='bold 11px "IBM Plex Mono",monospace'; ctx.textAlign="center";
+    if(x1<=x0) return; ctx.fillStyle=col+"14"; ctx.fillRect(x0,a.top,x1-x0,a.bottom-a.top); ctx.fillStyle=col; ctx.font='bold 11px "IBM Plex Mono",monospace'; ctx.textAlign="center";
     ctx.fillText(nom,(x0+x1)/2,a.top+14);}); ctx.restore();},
   afterDatasetsDraw(ch,_,o){const {ctx,scales:{x,y},chartArea:a}=ch; ctx.save(); ctx.font='10.5px "IBM Plex Mono",monospace';
-    (o.notas||[]).forEach(([i,v,txt,col,arriba])=>{const px=x.getPixelForValue(i),py=y.getPixelForValue(v), ty=arriba?py-18:py+24;
+    (o.notas||[]).forEach(([i,v,txt,col,arriba])=>{const px=x.getPixelForValue(i),py=y.getPixelForValue(v), ty=Math.max(a.top+30,arriba?py-18:py+24); if(px<a.left-1||px>a.right+1||py<a.top||py>a.bottom) return;
       ctx.strokeStyle="#888"; ctx.beginPath(); ctx.moveTo(px,py); ctx.lineTo(px,ty+(arriba?4:-12)); ctx.stroke();
       ctx.fillStyle=col; ctx.beginPath(); ctx.arc(px,py,3,0,7); ctx.fill();
       ctx.fillStyle="#ddd"; const w=ctx.measureText(txt).width; let tx=Math.min(Math.max(px-w/2,a.left+2),a.right-w-2); ctx.textAlign="left"; ctx.fillText(txt,tx,ty);}); ctx.restore();}};
@@ -4834,7 +4884,7 @@ function reservasGob(){
   c14=new Chart(document.getElementById("c14"),{type:"line",data:{labels:F,datasets:ds},
     options:{responsive:true,maintainAspectRatio:false,animation:false,interaction:{mode:"index",intersect:false},
       plugins:{legend:{display:false},fondosGob:{rangos,notas},tooltip:{callbacks:{title:it=>dmy(F[it[0].dataIndex]),label:it=>it.raw==null?null:`${it.dataset.label}: USD ${fmt(it.raw,1)} mil M`}}},
-      scales:{x:{grid:{display:false},ticks:{color:m,font,maxRotation:0,autoSkip:false,callback:(v,i)=>{const f=F[i],p=F[i-1]; return (p&&f.slice(0,4)!==p.slice(0,4))?f.slice(0,4):null;}}},
+      scales:{x:{grid:{display:false},ticks:{color:m,font,maxRotation:0,autoSkip:false,callback:v=>{const f=F[v],p=F[v-1]; return (p&&f.slice(0,4)!==p.slice(0,4))?f.slice(0,4):null;}}},
         y:{beginAtZero:true,suggestedMax:Math.ceil(Math.max(...V)*1.15/10)*10,grid:{color:g},ticks:{color:m,font},title:{display:true,text:"Miles de millones de USD",color:m,font}}}},plugins:[fondosGob]});
   document.getElementById("ngob").textContent=`Reservas brutas diarias (${fmt(F.length,0)} observaciones desde ${dmy(F[0])}). La variación de cada gobierno compara el primer y el último dato de su mandato; el de Javier Milei llega al último dato disponible (${dmy(F[F.length-1])}). Fuente: BCRA, variable 1 de la API de estadísticas, más los provisorios cargados.`;
 }
