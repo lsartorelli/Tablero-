@@ -1128,6 +1128,23 @@ def indicadores_extra():
         out["regulados"] = [[k, round(r[k] / n[k] / b, 3)] for k in sorted(r) if k in n]
     except Exception as e:
         av.append(f"precios regulados ({e})")
+    try:   # precio relativo de los autos: "Adquisición de vehículos" / Nivel general, IPC GBA del INDEC (jun-19 = 100)
+        import csv, io
+        req = urllib.request.Request("https://www.indec.gob.ar/ftp/cuadros/economia/serie_ipc_aperturas.csv",
+                                     headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            txt = resp.read().decode("latin-1")
+        ix = {"0": {}, "07.1": {}}
+        for f in csv.DictReader(io.StringIO(txt), delimiter=";"):
+            c = (f.get("Codigo") or "").strip()
+            if c in ix and (f.get("Region") or "").strip() == "GBA" and f.get("Indice_IPC") not in (None, "", "NA"):
+                p_ = f["Periodo"].strip()
+                ix[c][f"{p_[:4]}-{p_[4:6]}"] = float(f["Indice_IPC"].replace(",", "."))
+        v, gn = ix["07.1"], ix["0"]
+        b0 = v["2019-06"] / gn["2019-06"]
+        out["vehiculos"] = [[k, round(v[k] / gn[k] / b0 * 100, 1)] for k in sorted(v) if k in gn]
+    except Exception as e:
+        av.append(f"precio relativo de los autos ({e})")
     try:
         d = series_ds(["452.3_RESULTADO_ERO_0_M_20_25", "452.3_RESULTADO_RIO_0_M_18_54"], "2016-01-01")
         fin, pri = d["452.3_RESULTADO_ERO_0_M_20_25"], d["452.3_RESULTADO_RIO_0_M_18_54"]
@@ -3448,6 +3465,12 @@ details.nota>p{margin:4px 0 2px!important;padding:0!important;color:#9a9a9a!impo
     <p class="n" id="pregn" style="margin:8px 0 0"></p>
   </section>
 
+  <section data-sec="ipc" class="panel" id="pveh">
+    <div class="phead"><h2 id="pveht"></h2></div>
+    <div class="chartbox" style="height:320px"><canvas id="c55" aria-label="Precio de los autos relativo al resto de los precios, base junio 2019 igual a 100"></canvas></div>
+    <p class="n" id="pvehn" style="margin:8px 0 0"></p>
+  </section>
+
   <section data-sec="ipc" class="panel" id="pjub">
     <div class="phead"><h2 id="jubt">Jubilación mínima en términos reales</h2></div>
     <div class="gobs" id="jubcards"></div>
@@ -4535,6 +4558,23 @@ function panelesExtra(){
     const txtEsc=esc.filter(e=>e.m).map(e=>`al ritmo de los últimos ${e.n} meses (${fmt(e.g*100,2)} % por mes) llegaría en ${mesCorto(sumaMes(R[iU][0],e.m))}`).join("; ");
     txt("preg",`Ratio precios regulados / IPC (jun-19 = 1) · a ${mesCorto(R[iU][0])}${llega?` · recomposición ≈ ${mesCorto(llega)}`:""}`,`Precios regulados (tarifas de luz, gas y agua, transporte, combustibles, prepagas, educación, telefonía, etc.) divididos por el IPC general, ambos nacionales. Por debajo de 1 están atrasados respecto de junio 2019. Mínimo: ${fmt(V[iMn],2)} en ${mesCorto(R[iMn][0])}; hoy ${fmt(V[iU],2)}: ${falta>0?`les falta subir ${fmt(falta,1)} % por encima de la inflación para volver al nivel de jun-19`:`ya están por encima del nivel de jun-19`}. ${txtEsc?`Proyección (línea ámbar, supone que el ratio sigue subiendo al ritmo reciente; no es un pronóstico oficial): ${txtEsc}.`:""} Fuente: INDEC vía datos.gob.ar.`);
   } else ocultar("preg");
+  // 5b) Autos: adquisición de vehículos / IPC general (GBA), jun-19 = 100
+  if(H.vehiculos){const R=H.vehiculos, V=R.map(x=>x[1]), iU=V.length-1, iMx=V.indexOf(Math.max(...V)), iMn=V.indexOf(Math.min(...V));
+    const keys=R.map(x=>x[0]), i19=keys.indexOf("2019-06");
+    const lab=[[0,iMx,`Máx. ${mesCorto(R[iMx][0])}: ${fmt(V[iMx],1)}`,"#9ad",false],[0,iU,`${mesCorto(R[iU][0])}: ${fmt(V[iU],1)}`,"#5fb3ff",false]];
+    if(i19>=0) lab.push([0,i19,"jun-19: 100","#aaa",false]);
+    nuevo("c55",{type:"line",data:{labels:keys.map(mesCorto),datasets:[
+        {label:"Autos / IPC",data:V,borderColor:"#5fb3ff",borderWidth:2.6,pointRadius:0,tension:.2},
+        {label:"Nivel de jun-19",data:keys.map(()=>100),borderColor:"#777",borderDash:[5,4],borderWidth:1.2,pointRadius:0}]},
+      options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},etiquetas:{lista:lab},
+          lineasVert:{marcas:PRESIDENTES.map(([k,n])=>[keys.indexOf(k),n]).filter(x=>x[0]>0)},
+          tooltip:{callbacks:{label:it=>it.datasetIndex?"Nivel de jun-19: 100":`Autos / IPC: ${fmt(it.raw,1)}`}}},
+        scales:{x:{grid:{display:false},ticks:{color:m,font,maxTicksLimit:innerWidth<700?5:12,maxRotation:0}},
+          y:{grid:{color:g},ticks:{color:m,font,callback:v=>fmt(v,0)}}}},plugins:[etiquetas,lineasVert]});
+    const d=V[iU]-100, dMx=(V[iU]/V[iMx]-1)*100;
+    txt("pveh",`Autos: ${d>=0?`${fmt(d,1)} % más caros`:`${fmt(-d,1)} % más baratos`} que en jun-19 frente al resto de los precios · ${mesCorto(R[iU][0])}`,
+      `Índice de "Adquisición de vehículos" (autos 0 km y usados) dividido por el nivel general del IPC, región GBA del INDEC; junio 2019 = 100. Arriba de 100, los autos se encarecieron más que el resto de la canasta. Máximo: ${fmt(V[iMx],1)} en ${mesCorto(R[iMx][0])}; desde ahí bajaron ${fmt(-dMx,1)} % en términos reales. Mínimo de la serie: ${fmt(V[iMn],1)} en ${mesCorto(R[iMn][0])}. La serie del INDEC arranca en dic-16; la del IPC de la Ciudad (IDECBA) da valores parecidos pero no idénticos. Fuente: INDEC, serie_ipc_aperturas.`);
+  } else ocultar("pveh");
   // 6) Resultado fiscal
   if(H.fiscal&&H.fiscal.anual.length){const A=[...H.fiscal.anual], mv=H.fiscal.movil; if(mv) A.push([`12m a ${mesCorto(mv[0])}`,mv[1],mv[2]]);
     nuevo("c42",{type:"bar",data:{labels:A.map(x=>x[0]),datasets:[
