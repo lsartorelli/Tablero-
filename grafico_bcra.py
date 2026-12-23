@@ -1369,6 +1369,65 @@ MERVAL_CAMBIO = "2026-10-16"
 MERVAL_2001_2005 = {"2001-12": 295.0, "2002-01": 439.0, "2002-02": 398.0, "2002-03": 436.0, "2002-04": 388.0, "2002-05": 318.0, "2002-06": 351.0, "2002-07": 359.0, "2002-08": 375.0, "2002-09": 395.0, "2002-10": 435.0, "2002-11": 498.0, "2002-12": 525.0, "2003-01": 550.0, "2003-02": 594.0, "2003-03": 567.0, "2003-04": 636.0, "2003-05": 678.0, "2003-06": 766.0, "2003-07": 755.0, "2003-08": 713.0, "2003-09": 828.0, "2003-10": 930.0, "2003-11": 997.0, "2003-12": 1072.0, "2004-01": 1141.0, "2004-02": 1183.0, "2004-03": 1202.0, "2004-04": 1078.0, "2004-05": 953.0, "2004-06": 946.0, "2004-07": 966.0, "2004-08": 952.0, "2004-09": 1143.0, "2004-10": 1287.0, "2004-11": 1213.0, "2004-12": 1375.0, "2005-01": 1374.0, "2005-02": 1559.0, "2005-03": 1400.0, "2005-04": 1348.0, "2005-05": 1486.0, "2005-06": 1367.0, "2005-07": 1508.0}  # cierres mensuales anteriores a la serie de Ámbito
 MERVAL_ARCHIVO = os.path.join(BASE, "historial_merval.json")
 MERVAL_SP_ARCHIVO = os.path.join(BASE, "merval_sp_historico.json")
+HACIENDA_ARCHIVO = os.path.join(BASE, "hacienda_mag.json")
+MAG_PRECIOS = "https://www.mercadoagroganadero.com.ar/dll/hacienda1.dll/haciinfo000002"
+MAG_CATEGORIAS = {"novillito": "NOVILLITOS EyB M. 300/390", "novillo": "NOVILLOS Mest.EyB 431/460",
+                  "vaquillona": "VAQUILLONAS EyB M.270/390"}
+
+
+def hacienda_mag():
+    """Precio promedio por remate del novillito (EyB 300/390 kg), el novillo (mestizo EyB 431/460 kg) y la
+    vaquillona (EyB 270/390 kg) en el Mercado Agroganadero de Cañuelas. Parte de hacienda_mag.json y vuelve a
+    consultar los últimos 10 días hábiles (el día en curso es provisorio hasta el cierre). Devuelve, por
+    categoría, [[fecha, $/kg, cabezas], ...] y la serie del dólar mayorista para pasarlo a USD."""
+    import re
+    with open(HACIENDA_ARCHIVO, encoding="utf-8") as f:
+        guardado = json.load(f)
+    S = dict(guardado["serie"])
+    hoy = dt.date.today()
+    dias = [hoy - dt.timedelta(days=i) for i in range(15)]
+    dias = [d for d in dias if d.weekday() < 5][:10]
+    patrones = {k: re.compile(r"\|\s*" + re.escape(n) + r"\s*\|([\d.,]+)\|([\d.,]+)\|([\d.,]+)\|([\d.,]+)\|([\d.]+)")
+                for k, n in MAG_CATEGORIAS.items()}
+    num = lambda x: float(x.replace(".", "").replace(",", "."))
+    fallas, cambio = 0, False
+    for d in dias:
+        f_ = d.strftime("%d/%m/%Y")
+        try:
+            req = urllib.request.Request(MAG_PRECIOS, data=urllib.parse.urlencode({"txtFechaIni": f_, "txtFechaFin": f_}).encode(),
+                                         headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                h = r.read().decode("latin-1")
+        except Exception:
+            fallas += 1
+            continue
+        t = re.sub(r"<[^>]+>", "|", h)
+        t = re.sub(r"\|\s*\|+", "|", re.sub(r"[ \t]+", " ", t))
+        v = {}
+        for k, pat in patrones.items():
+            m = pat.search(t)
+            if m:
+                v[k] = [round(num(m.group(3)), 3), int(m.group(5).replace(".", ""))]
+        if v and S.get(d.isoformat()) != v:
+            S[d.isoformat()] = v
+            cambio = True
+    if fallas == len(dias):
+        aviso("no respondió el Mercado Agroganadero; el precio de la hacienda es el último guardado")
+    if cambio:
+        guardado["serie"] = {k: S[k] for k in sorted(S)}
+        try:
+            with open(HACIENDA_ARCHIVO, "w", encoding="utf-8") as f:
+                json.dump(guardado, f, ensure_ascii=False, separators=(",", ":"))
+        except OSError as e:
+            print(f"Aviso: no se pudo guardar {HACIENDA_ARCHIVO} ({e})")
+    ks = sorted(S)
+    out = {"series": {c: [[k, S[k][c][0], S[k][c][1]] for k in ks if c in S[k]] for c in MAG_CATEGORIAS},
+           "provisorio": ks[-1] == hoy.isoformat()}
+    try:
+        out["mayorista"] = {x["fecha"]: x["valor"] for x in serie(VAR_MAYORISTA, ks[0])}
+    except Exception as e:
+        aviso(f"no se pudo traer el dólar mayorista para pasar la hacienda a dólares ({e})")
+    return out
 ESCRITURAS_ARCHIVO = os.path.join(BASE, "escrituras_caba.json")
 ESCRIBANOS_API = "https://www.colegio-escribanos.org.ar/wp-json/wp/v2/posts?categories=382&per_page=3&_fields=date,title,content"
 _MESES_ES = {m: i + 1 for i, m in enumerate("enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre".split())}
@@ -2745,6 +2804,10 @@ def main():
     except Exception as e:
         aviso(f"no se pudieron armar las escrituras de CABA ({e})")
     try:
+        historicos["hacienda"] = hacienda_mag()
+    except Exception as e:
+        aviso(f"no se pudo armar el precio de la hacienda ({e})")
+    try:
         pr = cfg.get("precios_relativos", CONFIG_DEFECTO["precios_relativos"])
         historicos["relativos"] = precios_relativos(pr.get("base", "2023-11"), float(pr.get("gasto_hogar", 2000000)))
     except ImportError:
@@ -3210,6 +3273,16 @@ details.nota>p{margin:4px 0 2px!important;padding:0!important;color:#9a9a9a!impo
     <div class="gobs" id="esccards"></div>
     <div class="chartbox" style="height:380px"><canvas id="c56" aria-label="Cantidad de escrituras de compraventa por mes en la Ciudad de Buenos Aires, una línea por año"></canvas></div>
     <p class="n" id="escn" style="margin:8px 0 0"></p>
+  </section>
+
+  <section data-sec="actividad" class="panel" id="phac">
+    <div class="phead"><h2 id="hact">Hacienda en el Mercado Agroganadero</h2>
+      <div class="seg" role="group" aria-label="Categoría"><button type="button" data-hacc="novillito" aria-pressed="true">Novillito</button><button type="button" data-hacc="novillo" aria-pressed="false">Novillo</button><button type="button" data-hacc="vaquillona" aria-pressed="false">Vaquillona</button></div>
+      <div class="seg" role="group" aria-label="Moneda"><button type="button" data-hacm="ars" aria-pressed="true">$</button><button type="button" data-hacm="usd" aria-pressed="false">US$</button><button type="button" data-hacm="real" aria-pressed="false">$ de hoy</button></div>
+      <div class="seg" role="group" aria-label="Período"><button type="button" data-hacp="6" aria-pressed="true">6 meses</button><button type="button" data-hacp="12" aria-pressed="false">1 año</button><button type="button" data-hacp="0" aria-pressed="false">Todo</button></div></div>
+    <div class="gobs" id="haccards"></div>
+    <div class="chartbox" style="height:340px"><canvas id="c57" aria-label="Precio promedio por remate de novillito, novillo o vaquillona en el Mercado Agroganadero de Cañuelas"></canvas></div>
+    <p class="n" id="hacn" style="margin:8px 0 0"></p>
   </section>
 
   <section data-sec="actividad" class="panel" id="pmora">
@@ -4944,6 +5017,48 @@ function escrituras(){
   const mejores=anios.filter(a=>a<y).map(a=>[a,tot(a)]).sort((p,q)=>q[1]-p[1]).slice(0,3).map(([a,t])=>`${a} (${fmt(t,0)})`).join(", ");
   document.getElementById("escn").textContent=`Escrituras de compraventa de inmuebles ubicados en la Ciudad de Buenos Aires, una línea por año (${y} en rojo, ${y-1} en ámbar; tocá un año en la leyenda para ocultarlo o mostrarlo). En ${y} van ${fmt(acum(y),0)} escrituras hasta ${MES[mo-1]}, contra ${fmt(acum(y-1),0)} en el mismo período de ${y-1}. Mejores años completos desde ${y0}: ${mejores}. El Colegio publica cada mes alrededor del día 22 del mes siguiente y revisa levemente los meses anteriores; abril de 2020 casi no tuvo escrituras por la cuarentena. Fuente: Colegio de Escribanos de la Ciudad de Buenos Aires.`;
 }
+let c57=null, hacMon="ars", hacPer=6, hacCat="novillito";
+const HAC_CAT={novillito:["Novillito hasta 390 kg","NOVILLITOS EyB M. 300/390","novillitos mestizos y británicos de 300 a 390 kg"],
+  novillo:["Novillo 431 a 460 kg","NOVILLOS Mest.EyB 431/460","novillos mestizos y británicos de 431 a 460 kg"],
+  vaquillona:["Vaquillona hasta 390 kg","VAQUILLONAS EyB M.270/390","vaquillonas mestizas y británicas de 270 a 390 kg"]};
+function hacienda(){
+  const H=(D.historicos||{}).hacienda, panel=document.getElementById("phac");
+  const SER=H&&H.series&&H.series[hacCat];
+  if(!SER||SER.length<5){panel.style.display="none";return;}
+  const MAY=H.mayorista||{}, ipc=((D.historicos||{}).salarios||{}).ipc||{}, mk=Object.keys(MAY).sort(), ik=Object.keys(ipc).sort();
+  const tc=f=>{let lo=0,hi=mk.length-1,r=null;while(lo<=hi){const mi=(lo+hi)>>1;if(mk[mi]<=f){r=mk[mi];lo=mi+1}else hi=mi-1}return r?MAY[r]:null;};
+  const ipcU=ik.length?ipc[ik[ik.length-1]]:null, ipcM=m=>ipc[m]??(m>ik[ik.length-1]?ipcU:null);
+  const conv=(f,v)=>hacMon==="usd"?(tc(f)?v/tc(f):null):hacMon==="real"?(ipcU&&ipcM(f.slice(0,7))?v*ipcU/ipcM(f.slice(0,7)):null):v;
+  const todos=SER.map(([f,v,c])=>({f,v:conv(f,v),c})).filter(x=>x.v!=null);
+  const u=todos[todos.length-1], desde=(()=>{if(!hacPer) return "";const d=new Date(u.f+"T12:00:00");d.setMonth(d.getMonth()-hacPer);return d.toISOString().slice(0,10);})();
+  const S=todos.filter(x=>x.f>=desde);
+  // media móvil de 10 remates ponderada por cabezas (suaviza los días con poca oferta)
+  const mm=todos.map((x,i)=>{const w=todos.slice(Math.max(0,i-9),i+1);const c=w.reduce((a,b)=>a+b.c,0);return c?w.reduce((a,b)=>a+b.v*b.c,0)/c:x.v;});
+  const mmS=mm.slice(todos.length-S.length);
+  const unid=hacMon==="usd"?"US$/kg":"$/kg", dec=hacMon==="usd"?2:0, pre=hacMon==="usd"?"US$ ":"$ ";
+  const atras=dias=>{const d=new Date(u.f+"T12:00:00");d.setDate(d.getDate()-dias);const t=d.toISOString().slice(0,10);let r=null;for(let i=0;i<todos.length;i++){if(todos[i].f<=t)r=i;else break;}return r;};
+  const mmU=mm[mm.length-1], var_=dias=>{const i=atras(dias);return i==null?null:(mmU/mm[i]-1)*100;};
+  const cell=(t,v)=>`<div style="--c:${v==null?"#777":v>=0?"#00d26a":"#ff3b3b"}"><div class="nm">${t}</div><div class="pc">${v==null?"s/d":(v>0?"▲ +":"▼ ")+fmt(v,1)+" %"}</div></div>`;
+  document.getElementById("haccards").innerHTML=
+    `<div style="--c:#ffb000"><div class="nm">${dmy(u.f)}${H.provisorio&&u.f===new Date().toISOString().slice(0,10)?" · PARCIAL":""}</div><div class="pc">${pre}${fmt(u.v,dec)}</div><div class="rg">por kg vivo + IVA · ${fmt(u.c,0)} cabezas</div></div>`+
+    cell("VS. 1 MES",var_(30))+cell("VS. 6 MESES",var_(182))+cell("VS. 1 AÑO",var_(365));
+  const m=css("--muted"), g=css("--line"), font={family:"IBM Plex Mono",size:11};
+  c57?.destroy();
+  c57=new Chart(document.getElementById("c57"),{type:"line",data:{labels:S.map(x=>`${x.f.slice(8,10)}/${x.f.slice(5,7)}/${x.f.slice(2,4)}`),datasets:[
+      {label:"Precio del remate",data:S.map(x=>x.v),borderColor:"rgba(95,179,255,.55)",borderWidth:1.2,pointRadius:0,tension:.25},
+      {label:"Promedio de 10 remates",data:mmS,borderColor:"#ffb000",borderWidth:2.6,pointRadius:0,tension:.3}]},
+    options:{responsive:true,maintainAspectRatio:false,interaction:{mode:"index",intersect:false},
+      plugins:{legend:{labels:{color:m,boxWidth:12,font}},tooltip:{callbacks:{label:it=>`${it.dataset.label}: ${pre}${fmt(it.raw,dec)}`,
+        afterBody:its=>{const x=S[its[0].dataIndex];return x?`Cabezas: ${fmt(x.c,0)}`:"";}}}},
+      scales:{x:{grid:{display:false},ticks:{color:m,font,maxTicksLimit:innerWidth<700?5:10,maxRotation:0}},
+        y:{grid:{color:g},ticks:{color:m,font,callback:v=>pre+fmt(v,dec)}}}}});
+  const nom={ars:"en pesos",usd:"en dólares (mayorista A3500)",real:"en pesos de hoy (ajustado por IPC)"}[hacMon];
+  document.getElementById("hact").textContent=`${HAC_CAT[hacCat][0]} · Mercado Agroganadero ${nom}`;
+  document.getElementById("hacn").textContent=`Precio promedio de cada remate de la categoría "${HAC_CAT[hacCat][1]}" (${HAC_CAT[hacCat][2]}) en el Mercado Agroganadero de Cañuelas, en ${unid} vivo más IVA. La línea ámbar promedia los últimos 10 remates pesando por cabezas, porque los días con poca hacienda mueven mucho el precio; las variaciones de las tarjetas usan ese promedio. ${H.provisorio?"El remate del día es parcial hasta el cierre. ":""}${hacMon==="usd"?"Se divide por el dólar mayorista del día. ":hacMon==="real"?"Se ajusta por el IPC del mes de cada remate. ":""}Serie desde mayo de 2022 (apertura en Cañuelas). Fuente: Mercado Agroganadero S.A.`;
+}
+document.querySelectorAll("[data-hacc]").forEach(b=>b.onclick=()=>{hacCat=b.dataset.hacc;document.querySelectorAll("[data-hacc]").forEach(x=>x.setAttribute("aria-pressed",x===b));hacienda();});
+document.querySelectorAll("[data-hacm]").forEach(b=>b.onclick=()=>{hacMon=b.dataset.hacm;document.querySelectorAll("[data-hacm]").forEach(x=>x.setAttribute("aria-pressed",x===b));hacienda();});
+document.querySelectorAll("[data-hacp]").forEach(b=>b.onclick=()=>{hacPer=+b.dataset.hacp;document.querySelectorAll("[data-hacp]").forEach(x=>x.setAttribute("aria-pressed",x===b));hacienda();});
 function patentes(){
   const P=D.patentamientos||{}, panel=document.getElementById("ppat");
   if(!P.autos&&!P.motos){panel.style.display="none";return;}
@@ -4985,7 +5100,7 @@ function servicios(){
   document.getElementById("nserv").textContent=`Último: USD ${fmt(u[i],0)} M en los 12 meses a ${mesCorto(u[0])}${a?`, ${fmt((u[i]/a[i]-1)*100,0)} % más que un año antes`:""}. Son los dólares que ingresan por el mercado de cambios por cada servicio (balance cambiario del BCRA), por eso pueden diferir de las estadísticas del INDEC. Fuente: BCRA vía datos.gob.ar.`;
 }
 document.querySelectorAll("[data-sv]").forEach(b=>b.onclick=()=>{svVista=b.dataset.sv;document.querySelectorAll("[data-sv]").forEach(x=>x.setAttribute("aria-pressed",x===b));servicios();});
-setTimeout(()=>{mepBrasil();salarios();servicios();patentes();escrituras();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();},0);
+setTimeout(()=>{mepBrasil();salarios();servicios();patentes();escrituras();hacienda();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();},0);
 
 // Semáforo de actividad
 function semaforoTabla(){
@@ -5238,7 +5353,7 @@ function render(){
 
 }
 document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{mode=b.dataset.mode;document.querySelectorAll("[data-mode]").forEach(x=>x.setAttribute("aria-pressed",x===b));render();});
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();escrituras();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();polymarket();probDefault();sfs();});
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();escrituras();hacienda();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();polymarket();probDefault();sfs();});
 render();
 function avisos(){const A=D.avisos||[], el=document.getElementById("avisos"); el.innerHTML=A.length?`<section class="panel" style="border-color:var(--bad)"><div class="k" style="color:var(--bad)">Avisos de la última actualización</div><ul class="n" style="margin:6px 0 0;padding-left:18px">${A.map(a=>`<li>${a.replace(/</g,"&lt;")}</li>`).join("")}</ul></section>`:"";}
 avisos();
@@ -5313,7 +5428,7 @@ document.addEventListener("keydown",e=>{ if(e.target.tagName==="SELECT"||e.targe
 })();
 (function reloj(){const el=document.getElementById("clk"); const f=()=>{el.textContent=new Date().toLocaleString("es-AR",{day:"2-digit",month:"2-digit",year:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false})+" ART";}; f(); setInterval(f,30000);})();
 // Redibuja cuando termina de cargar la tipografía, para que las etiquetas midan bien
-if(document.fonts&&document.fonts.ready) document.fonts.ready.then(()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();escrituras();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();polymarket();probDefault();sfs();});
+if(document.fonts&&document.fonts.ready) document.fonts.ready.then(()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();escrituras();hacienda();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();polymarket();probDefault();sfs();});
 // Recarga la página cada 10 minutos para tomar la última versión generada
 // Recarga salteando la caché del navegador (agrega ?t=… al link)
 const recargar=()=>location.replace(location.pathname+"?t="+Date.now()+location.hash);
