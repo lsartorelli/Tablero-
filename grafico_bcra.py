@@ -1369,6 +1369,80 @@ MERVAL_CAMBIO = "2026-10-16"
 MERVAL_2001_2005 = {"2001-12": 295.0, "2002-01": 439.0, "2002-02": 398.0, "2002-03": 436.0, "2002-04": 388.0, "2002-05": 318.0, "2002-06": 351.0, "2002-07": 359.0, "2002-08": 375.0, "2002-09": 395.0, "2002-10": 435.0, "2002-11": 498.0, "2002-12": 525.0, "2003-01": 550.0, "2003-02": 594.0, "2003-03": 567.0, "2003-04": 636.0, "2003-05": 678.0, "2003-06": 766.0, "2003-07": 755.0, "2003-08": 713.0, "2003-09": 828.0, "2003-10": 930.0, "2003-11": 997.0, "2003-12": 1072.0, "2004-01": 1141.0, "2004-02": 1183.0, "2004-03": 1202.0, "2004-04": 1078.0, "2004-05": 953.0, "2004-06": 946.0, "2004-07": 966.0, "2004-08": 952.0, "2004-09": 1143.0, "2004-10": 1287.0, "2004-11": 1213.0, "2004-12": 1375.0, "2005-01": 1374.0, "2005-02": 1559.0, "2005-03": 1400.0, "2005-04": 1348.0, "2005-05": 1486.0, "2005-06": 1367.0, "2005-07": 1508.0}  # cierres mensuales anteriores a la serie de Ámbito
 MERVAL_ARCHIVO = os.path.join(BASE, "historial_merval.json")
 MERVAL_SP_ARCHIVO = os.path.join(BASE, "merval_sp_historico.json")
+ESCRITURAS_ARCHIVO = os.path.join(BASE, "escrituras_caba.json")
+ESCRIBANOS_API = "https://www.colegio-escribanos.org.ar/wp-json/wp/v2/posts?categories=382&per_page=3&_fields=date,title,content"
+_MESES_ES = {m: i + 1 for i, m in enumerate("enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre".split())}
+_MESES_ES["setiembre"] = 9
+
+
+def escrituras_caba():
+    """Escrituras de compraventa en CABA por mes (Colegio de Escribanos). Parte del histórico guardado en
+    escrituras_caba.json y lo completa con el Excel "Comparativo anual por mes" de los últimos informes, que trae
+    el mismo mes de todos los años (con revisiones). Si el Excel no se puede leer, usa el número del texto."""
+    import html as _html, re
+    import xlrd
+    with open(ESCRITURAS_ARCHIVO, encoding="utf-8") as f:
+        guardado = json.load(f)
+    S = dict(guardado["serie"])
+    cambio = False
+    try:
+        posts = get_json(ESCRIBANOS_API)
+    except Exception as e:
+        posts = []
+        aviso(f"no se pudieron consultar las escrituras del Colegio de Escribanos ({e}); se muestran las guardadas")
+    for p in posts:
+        tit = _html.unescape(p["title"]["rendered"]).lower()
+        txt = _html.unescape(p["content"]["rendered"])
+        m = re.search(r"(" + "|".join(_MESES_ES) + r")\s*(?:de\s*)?(20\d\d)", tit)
+        if not m:
+            continue
+        mes, anio = _MESES_ES[m.group(1)], m.group(2)
+        valores = {}
+        for u in re.findall(r'href="([^"]+\.xlsx?)"', txt):
+            nombre = u.rsplit("/", 1)[-1]
+            if not re.search(r"compar\w*.anual", nombre, re.I) or re.search(r"hipotec", nombre, re.I):
+                continue
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    libro = xlrd.open_workbook(file_contents=r.read())
+                nm = m.group(1)[:3]
+                # primero la hoja del mes (o "Hoja1"): algunos archivos traen hojas de otros meses
+                hojas = sorted(libro.sheets(), key=lambda h: 0 if (nm in h.name.lower() or h.name.lower().startswith("hoja")) else 1)
+                for h in hojas:
+                    for fi in range(h.nrows):
+                        fila = h.row_values(fi)
+                        for i, celda in enumerate(fila[:-1]):
+                            a = re.fullmatch(r"\s*A[ñn]o\s*((?:19|20)\d\d)\s*", str(celda))
+                            if a:
+                                try:
+                                    valores[a.group(1)] = int(float(fila[i + 1]))
+                                except (TypeError, ValueError):
+                                    pass
+                                break
+                    if valores:
+                        break
+            except Exception as e:
+                print(f"Aviso: no se pudo leer {nombre} ({e})")
+            break
+        if not valores:
+            plano = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", txt))
+            n = re.search(r"Actos de escrituras de compraventa\s*([\d.]+)", plano, re.I)
+            if n:
+                valores[anio] = int(n.group(1).replace(".", ""))
+        for y, v in valores.items():
+            k = f"{y}-{mes:02d}"
+            if y >= "2011" and S.get(k) != v:
+                S[k] = v
+                cambio = True
+    if cambio:
+        guardado["serie"] = {k: S[k] for k in sorted(S)}
+        try:
+            with open(ESCRITURAS_ARCHIVO, "w", encoding="utf-8") as f:
+                json.dump(guardado, f, ensure_ascii=False, indent=0)
+        except OSError as e:
+            print(f"Aviso: no se pudo guardar {ESCRITURAS_ARCHIVO} ({e})")
+    return {k: S[k] for k in sorted(S)}
 
 
 def _rava_merval(fecha):
@@ -2667,6 +2741,10 @@ def main():
     except Exception as e:
         aviso(f"no se pudo leer la mora del crédito del Informe sobre Bancos ({e})")
     try:
+        historicos["escrituras"] = escrituras_caba()
+    except Exception as e:
+        aviso(f"no se pudieron armar las escrituras de CABA ({e})")
+    try:
         pr = cfg.get("precios_relativos", CONFIG_DEFECTO["precios_relativos"])
         historicos["relativos"] = precios_relativos(pr.get("base", "2023-11"), float(pr.get("gasto_hogar", 2000000)))
     except ImportError:
@@ -3125,6 +3203,13 @@ details.nota>p{margin:4px 0 2px!important;padding:0!important;color:#9a9a9a!impo
     <div class="gobs" id="patcards"></div>
     <div class="chartbox" style="height:320px"><canvas id="c20" aria-label="Patentamientos mensuales del año actual contra el año anterior"></canvas></div>
     <p class="n" id="npat" style="margin:8px 0 0"></p>
+  </section>
+
+  <section data-sec="actividad" class="panel" id="pesc">
+    <div class="phead"><h2 id="esct">Escrituras de compraventa en CABA</h2></div>
+    <div class="gobs" id="esccards"></div>
+    <div class="chartbox" style="height:380px"><canvas id="c56" aria-label="Cantidad de escrituras de compraventa por mes en la Ciudad de Buenos Aires, una línea por año"></canvas></div>
+    <p class="n" id="escn" style="margin:8px 0 0"></p>
   </section>
 
   <section data-sec="actividad" class="panel" id="pmora">
@@ -4827,6 +4912,38 @@ setTimeout(realBrasil,0);
 
 // Patentamientos
 let c20, patVista="autos";
+let c56=null;
+function escrituras(){
+  const S=(D.historicos||{}).escrituras, panel=document.getElementById("pesc");
+  if(!S||!Object.keys(S).length){panel.style.display="none";return;}
+  const ks=Object.keys(S).sort(), u=ks[ks.length-1], y=+u.slice(0,4), mo=+u.slice(5), k=(yy,mm)=>`${yy}-${String(mm).padStart(2,"0")}`;
+  const MES=["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
+  const acum=yy=>{let t=0;for(let i=1;i<=mo;i++) t+=S[k(yy,i)]||0;return t;}, pc=(a,b)=>b?(a/b-1)*100:null;
+  const cell=(t,v)=>`<div style="--c:${v>=0?"#00d26a":"#ff3b3b"}"><div class="nm">${t}</div><div class="pc">${v==null?"s/d":(v>0?"▲ +":"▼ ")+fmt(v,1)+" %"}</div></div>`;
+  // ranking del mes: puesto del último dato entre el mismo mes de todos los años
+  const mismos=Object.keys(S).filter(x=>+x.slice(5)===mo).map(x=>S[x]).sort((a,b)=>b-a), puesto=mismos.indexOf(S[u])+1;
+  const y0=+ks[0].slice(0,4);
+  document.getElementById("esccards").innerHTML=
+    `<div style="--c:#ffb000"><div class="nm">${MES[mo-1].toUpperCase()} ${y}</div><div class="pc">${fmt(S[u],0)}</div><div class="rg">escrituras · ${puesto}° de ${mismos.length} ${MES[mo-1]}s desde ${y0}</div></div>`+
+    cell("VAR. M/M",pc(S[u],S[mo===1?k(y-1,12):k(y,mo-1)]))+cell("VAR. A/A",pc(S[u],S[k(y-1,mo)]))+cell(`VAR. ACUM. (ENE-${MES[mo-1].slice(0,3).toUpperCase()})`,pc(acum(y),acum(y-1)));
+  const m=css("--muted"), g=css("--line"), font={family:"IBM Plex Mono",size:11}, L=MES.map(x=>x.slice(0,3));
+  const anios=[]; for(let a=y0;a<=y;a++) anios.push(a);
+  const gris=a=>{const t=(a-y0)/Math.max(1,y-2-y0); return `rgba(${Math.round(90+70*t)},${Math.round(100+70*t)},${Math.round(115+70*t)},.75)`;};
+  const ds=anios.map(a=>({label:String(a),data:L.map((_,i)=>S[k(a,i+1)]??null),
+    borderColor:a===y?"#ff5a36":a===y-1?"#ffb000":gris(a),borderWidth:a===y?4:a===y-1?2.4:1.2,
+    pointRadius:a===y?3.5:a===y-1?2:0,tension:.15,order:a===y?0:a===y-1?1:2}));
+  ds.forEach(d=>{d.backgroundColor=d.borderColor; d.pointBackgroundColor=d.borderColor;});
+  c56?.destroy();
+  c56=new Chart(document.getElementById("c56"),{type:"line",data:{labels:L,datasets:ds},
+    options:{responsive:true,maintainAspectRatio:false,interaction:{mode:"index",intersect:false},
+      plugins:{legend:{position:"bottom",labels:{color:m,boxWidth:10,boxHeight:3,font:{...font,size:10},sort:(a,b)=>+a.text-+b.text}},
+        tooltip:{itemSort:(a,b)=>(b.raw??-1)-(a.raw??-1),callbacks:{label:it=>it.raw==null?null:`${it.dataset.label}: ${fmt(it.raw,0)}`}}},
+      scales:{x:{grid:{color:g},ticks:{color:m,font}},y:{beginAtZero:true,grid:{color:g},ticks:{color:m,font,callback:v=>fmt(v)}},}}});
+  document.getElementById("esct").textContent=`Escrituras de compraventa en CABA · ${y0} a ${y}`;
+  const tot=a=>{let t=0;for(let i=1;i<=12;i++) t+=S[k(a,i)]||0;return t;};
+  const mejores=anios.filter(a=>a<y).map(a=>[a,tot(a)]).sort((p,q)=>q[1]-p[1]).slice(0,3).map(([a,t])=>`${a} (${fmt(t,0)})`).join(", ");
+  document.getElementById("escn").textContent=`Escrituras de compraventa de inmuebles ubicados en la Ciudad de Buenos Aires, una línea por año (${y} en rojo, ${y-1} en ámbar; tocá un año en la leyenda para ocultarlo o mostrarlo). En ${y} van ${fmt(acum(y),0)} escrituras hasta ${MES[mo-1]}, contra ${fmt(acum(y-1),0)} en el mismo período de ${y-1}. Mejores años completos desde ${y0}: ${mejores}. El Colegio publica cada mes alrededor del día 22 del mes siguiente y revisa levemente los meses anteriores; abril de 2020 casi no tuvo escrituras por la cuarentena. Fuente: Colegio de Escribanos de la Ciudad de Buenos Aires.`;
+}
 function patentes(){
   const P=D.patentamientos||{}, panel=document.getElementById("ppat");
   if(!P.autos&&!P.motos){panel.style.display="none";return;}
@@ -4868,7 +4985,7 @@ function servicios(){
   document.getElementById("nserv").textContent=`Último: USD ${fmt(u[i],0)} M en los 12 meses a ${mesCorto(u[0])}${a?`, ${fmt((u[i]/a[i]-1)*100,0)} % más que un año antes`:""}. Son los dólares que ingresan por el mercado de cambios por cada servicio (balance cambiario del BCRA), por eso pueden diferir de las estadísticas del INDEC. Fuente: BCRA vía datos.gob.ar.`;
 }
 document.querySelectorAll("[data-sv]").forEach(b=>b.onclick=()=>{svVista=b.dataset.sv;document.querySelectorAll("[data-sv]").forEach(x=>x.setAttribute("aria-pressed",x===b));servicios();});
-setTimeout(()=>{mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();},0);
+setTimeout(()=>{mepBrasil();salarios();servicios();patentes();escrituras();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();},0);
 
 // Semáforo de actividad
 function semaforoTabla(){
@@ -5121,7 +5238,7 @@ function render(){
 
 }
 document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{mode=b.dataset.mode;document.querySelectorAll("[data-mode]").forEach(x=>x.setAttribute("aria-pressed",x===b));render();});
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();polymarket();probDefault();sfs();});
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();escrituras();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();polymarket();probDefault();sfs();});
 render();
 function avisos(){const A=D.avisos||[], el=document.getElementById("avisos"); el.innerHTML=A.length?`<section class="panel" style="border-color:var(--bad)"><div class="k" style="color:var(--bad)">Avisos de la última actualización</div><ul class="n" style="margin:6px 0 0;padding-left:18px">${A.map(a=>`<li>${a.replace(/</g,"&lt;")}</li>`).join("")}</ul></section>`:"";}
 avisos();
@@ -5196,7 +5313,7 @@ document.addEventListener("keydown",e=>{ if(e.target.tagName==="SELECT"||e.targe
 })();
 (function reloj(){const el=document.getElementById("clk"); const f=()=>{el.textContent=new Date().toLocaleString("es-AR",{day:"2-digit",month:"2-digit",year:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false})+" ART";}; f(); setInterval(f,30000);})();
 // Redibuja cuando termina de cargar la tipografía, para que las etiquetas midan bien
-if(document.fonts&&document.fonts.ready) document.fonts.ready.then(()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();polymarket();probDefault();sfs();});
+if(document.fonts&&document.fonts.ready) document.fonts.ready.then(()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();escrituras();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();polymarket();probDefault();sfs();});
 // Recarga la página cada 10 minutos para tomar la última versión generada
 // Recarga salteando la caché del navegador (agrega ?t=… al link)
 const recargar=()=>location.replace(location.pathname+"?t="+Date.now()+location.hash);
