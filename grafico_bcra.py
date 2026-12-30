@@ -642,6 +642,33 @@ def sipa_privado_desest():
     return out
 
 
+def sipa_remuneracion():
+    """Remuneración promedio de los asalariados registrados del sector privado, sin estacionalidad, a valores
+    corrientes (Excel de la Secretaría de Trabajo, cuadro A.4, columna "Remuneración promedio - sin estacionalidad")."""
+    import re as _re
+    html_ = get_bytes(SIPA_PAGINA).decode("utf-8", "ignore")
+    links = sorted(set(_re.findall(r"/sites/default/files/trabajoregistrado_(\d{4})_estadisticas\.xlsx", html_)))
+    if not links:
+        return {}
+    filas = leer_hoja_xlsx(get_bytes(f"https://www.argentina.gob.ar/sites/default/files/trabajoregistrado_{links[-1]}_estadisticas.xlsx"), "A.4")
+    meses = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+    out = {}
+    for f in filas:
+        try:
+            a_, v_ = str(f["A"]).strip().rstrip("*").strip().lower(), float(f["E"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        try:  # fecha como número de Excel o como texto "sep-26"
+            d = dt.date(1899, 12, 30) + dt.timedelta(days=int(float(a_)))
+            out[d.strftime("%Y-%m")] = round(v_, 2)
+        except ValueError:
+            m_ = _re.match(r"([a-záé]{3})[a-z]*[-/ ]?(\d{2,4})$", a_)
+            if m_ and m_.group(1)[:3] in meses:
+                y_ = int(m_.group(2)); y_ = y_ + 2000 if y_ < 100 else y_
+                out[f"{y_}-{meses.index(m_.group(1)[:3]) + 1:02d}"] = round(v_, 2)
+    return {k: out[k] for k in sorted(out)}
+
+
 def semaforo(hoy, infl_mensual, extra=None, manual=None):
     desde = f"{hoy.year - 3}-01-01"
     ids = [x[3] for x in SEMAFORO if x[2] == "ds"]
@@ -2804,6 +2831,10 @@ def main():
     except Exception as e:
         aviso(f"no se pudieron armar las escrituras de CABA ({e})")
     try:
+        historicos["remuneracion"] = sipa_remuneracion()
+    except Exception as e:
+        aviso(f"no se pudo traer la remuneración promedio del SIPA ({e})")
+    try:
         historicos["hacienda"] = hacienda_mag()
     except Exception as e:
         aviso(f"no se pudo armar el precio de la hacienda ({e})")
@@ -3611,6 +3642,14 @@ details.nota>p{margin:4px 0 2px!important;padding:0!important;color:#9a9a9a!impo
     <p class="n" id="nsal" style="margin:8px 0 0"></p>
   </section>
 
+  <section data-sec="ipc" class="panel" id="prem">
+    <div class="phead"><h2 id="remt">Salario promedio real del sector privado</h2>
+      <div class="seg" role="group" aria-label="Frecuencia"><button type="button" data-remf="t" aria-pressed="true">Trimestral</button><button type="button" data-remf="m" aria-pressed="false">Mensual</button></div></div>
+    <div class="gobs" id="remcards"></div>
+    <div class="chartbox" style="height:360px"><canvas id="c58" aria-label="Salario promedio real de los asalariados registrados del sector privado, a precios del último mes"></canvas></div>
+    <p class="n" id="remn" style="margin:8px 0 0"></p>
+  </section>
+
   <section data-sec="ipc" class="panel" id="prel">
     <div class="phead"><h2 id="relt">Ajuste de precios relativos</h2></div>
     <div class="chartbox" id="relbox" style="height:560px"><canvas id="c32" aria-label="Cambio del gasto mensual por rubro por el cambio de precios relativos"></canvas></div>
@@ -4198,6 +4237,46 @@ function jubilacion(){
   document.getElementById("njub").textContent=`Haber mínimo jubilatorio de cada mes llevado a pesos de ${mesCorto(J.base)} con la inflación (IPC del INDEC; IPC de San Luis entre 2007 y 2016)${J.ipc_estimado?"; la inflación del último mes es estimada con la anterior":""}. La línea verde suma el bono extraordinario (desde dic-23; los bonos de 2022-2023 no están incluidos). Hasta 2024 la movilidad era trimestral o semestral, por eso la forma de serrucho. Se actualiza sola con el haber oficial; el haber de un mes ya anunciado pero no cargado y el monto del bono se ajustan en config.json, bloque "jubilacion". Fuentes: ANSES / Secretaría de Seguridad Social vía datos.gob.ar, INDEC.`;
 }
 setTimeout(jubilacion,0);
+
+// Salario promedio real del sector privado (SIPA, desestacionalizado), a precios del último mes
+let c58=null, remFrec="t";
+function remuneracion(){
+  const R=(D.historicos||{}).remuneracion, ipc=((D.historicos||{}).salarios||{}).ipc||{}, panel=document.getElementById("prem");
+  const ks=R?Object.keys(R).filter(k=>ipc[k]).sort():[];
+  if(ks.length<24){panel.style.display="none";return;}
+  const ult=ks[ks.length-1], base=ipc[ult], real=Object.fromEntries(ks.map(k=>[k,R[k]*base/ipc[k]]));
+  const MES=["ene","feb","mar","abr","may","jun","jul","ago","sep","oct","nov","dic"], TR=["I","II","III","IV"];
+  let P=[];
+  if(remFrec==="t"){const Q={};ks.filter(k=>k>="2017-01").forEach(k=>{const q=`${k.slice(0,4)}-${Math.floor((+k.slice(5)-1)/3)}`;(Q[q]=Q[q]||[]).push(real[k]);});
+    P=Object.entries(Q).filter(([,v])=>v.length===3).map(([q,v])=>({k:q,t:`${TR[+q.slice(5)]} trim. ${q.slice(0,4)}`,c:`${TR[+q.slice(5)]}-${q.slice(2,4)}`,v:v.reduce((a,b)=>a+b,0)/3}));}
+  else P=ks.filter(k=>k>="2017-01").map(k=>({k,t:`${MES[+k.slice(5)-1]} ${k.slice(0,4)}`,c:`${MES[+k.slice(5)-1]}-${k.slice(2,4)}`,v:real[k]}));
+  const V=P.map(x=>x.v), u=P[P.length-1], hace=P[P.length-1-(remFrec==="t"?4:12)];
+  const iMx=V.indexOf(Math.max(...V)), iMn=V.indexOf(Math.min(...V));
+  const pc=(a,b)=>b?(a/b-1)*100:null, cell=(t,v,sub)=>`<div style="--c:${v==null?"#777":v>=0?"#00d26a":"#ff3b3b"}"><div class="nm">${t}</div><div class="pc">${v==null?"s/d":(v>0?"▲ +":"▼ ")+fmt(v,1)+" %"}</div><div class="rg">${sub}</div></div>`;
+  const desde23=P.find(x=>remFrec==="t"?x.k==="2023-3":x.k==="2023-11");
+  document.getElementById("remcards").innerHTML=
+    `<div style="--c:#ffb000"><div class="nm">${u.t.toUpperCase()}</div><div class="pc">$ ${fmt(u.v,0)}</div><div class="rg">por mes, a precios de ${MES[+ult.slice(5)-1]} ${ult.slice(0,4)}</div></div>`+
+    cell("EN UN AÑO",pc(u.v,hace&&hace.v),hace?`vs. ${hace.t}`:"")+
+    cell("VS. MÁXIMO",pc(u.v,V[iMx]),`${P[iMx].t}: $ ${fmt(V[iMx],0)}`)+
+    cell("VS. ANTES DE MILEI",desde23?pc(u.v,desde23.v):null,desde23?`${desde23.t}: $ ${fmt(desde23.v,0)}`:"");
+  // rótulos: máximo, mínimo, hace un año y último (pocos, para que no se pisen)
+  const iHace=hace?P.indexOf(hace):-1, lab=[[0,iMx,`Máx. $ ${fmt(V[iMx]/1e6,2)} M`,"#3fd0a8",false],[0,iMn,`Mín. $ ${fmt(V[iMn]/1e6,2)} M`,"#ff6b6b",false],
+    [0,P.length-1,`$ ${fmt(u.v/1e6,2)} M`,"#ffb000"]];
+  if(iHace>=0&&innerWidth>=700) lab.push([0,iHace,`hace un año: $ ${fmt(hace.v/1e6,2)} M`,"#9b6fd0",false]);
+  const m=css("--muted"), g=css("--line"), font={family:"IBM Plex Mono",size:11};
+  c58?.destroy();
+  c58=new Chart(document.getElementById("c58"),{type:"line",data:{labels:P.map(x=>x.c),datasets:[
+      {label:"Salario promedio real",data:V,borderColor:"#12a07e",backgroundColor:"#12a07e",borderWidth:2.6,tension:.2,
+       pointRadius:P.map((x,i)=>lab.some(l=>l[1]===i)?4:(remFrec==="t"?2:0)),pointBackgroundColor:P.map((x,i)=>i===P.length-1?"#ffb000":lab.some(l=>l[1]===i)?"#9b6fd0":"#12a07e")}]},
+    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},etiquetas:{lista:lab},
+        lineasVert:{marcas:PRESIDENTES.map(([k,n])=>{const kk=remFrec==="t"?`${k.slice(0,4)}-${Math.floor((+k.slice(5)-1)/3)}`:k;return [P.findIndex(x=>x.k===kk),n];}).filter(x=>x[0]>0)},
+        tooltip:{callbacks:{title:it=>P[it[0].dataIndex].t,label:it=>`Salario real: $ ${fmt(it.raw,0)}`}}},
+      scales:{x:{grid:{display:false},ticks:{color:m,font,maxTicksLimit:innerWidth<700?5:12,maxRotation:0}},
+        y:{grace:"6%",grid:{color:g},ticks:{color:m,font,callback:v=>`$ ${fmt(v/1e6,1)} M`}}}},plugins:[etiquetas,lineasVert]});
+  document.getElementById("remt").textContent=`Salario promedio real del sector privado · ${u.t}: $ ${fmt(u.v,0)}`;
+  document.getElementById("remn").textContent=`Remuneración bruta promedio (por todo concepto) de los asalariados registrados del sector privado, serie sin estacionalidad, llevada a precios de ${MES[+ult.slice(5)-1]} ${ult.slice(0,4)} con el IPC nacional. ${remFrec==="t"?"Cada punto es el promedio de los tres meses del trimestre. ":""}Es el promedio (no la mediana): lo empujan los sueldos altos. Sale con unos tres meses de atraso. Fuente: Secretaría de Trabajo (SIPA, cuadro A.4) e INDEC (IPC).`;
+}
+document.querySelectorAll("[data-remf]").forEach(b=>b.onclick=()=>{remFrec=b.dataset.remf;document.querySelectorAll("[data-remf]").forEach(x=>x.setAttribute("aria-pressed",x===b));remuneracion();});
 
 // Salario real por mandato
 let c29;
@@ -5100,7 +5179,7 @@ function servicios(){
   document.getElementById("nserv").textContent=`Último: USD ${fmt(u[i],0)} M en los 12 meses a ${mesCorto(u[0])}${a?`, ${fmt((u[i]/a[i]-1)*100,0)} % más que un año antes`:""}. Son los dólares que ingresan por el mercado de cambios por cada servicio (balance cambiario del BCRA), por eso pueden diferir de las estadísticas del INDEC. Fuente: BCRA vía datos.gob.ar.`;
 }
 document.querySelectorAll("[data-sv]").forEach(b=>b.onclick=()=>{svVista=b.dataset.sv;document.querySelectorAll("[data-sv]").forEach(x=>x.setAttribute("aria-pressed",x===b));servicios();});
-setTimeout(()=>{mepBrasil();salarios();servicios();patentes();escrituras();hacienda();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();},0);
+setTimeout(()=>{mepBrasil();salarios();servicios();patentes();escrituras();hacienda();remuneracion();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();},0);
 
 // Semáforo de actividad
 function semaforoTabla(){
@@ -5353,7 +5432,7 @@ function render(){
 
 }
 document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{mode=b.dataset.mode;document.querySelectorAll("[data-mode]").forEach(x=>x.setAttribute("aria-pressed",x===b));render();});
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();escrituras();hacienda();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();polymarket();probDefault();sfs();});
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();escrituras();hacienda();remuneracion();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();polymarket();probDefault();sfs();});
 render();
 function avisos(){const A=D.avisos||[], el=document.getElementById("avisos"); el.innerHTML=A.length?`<section class="panel" style="border-color:var(--bad)"><div class="k" style="color:var(--bad)">Avisos de la última actualización</div><ul class="n" style="margin:6px 0 0;padding-left:18px">${A.map(a=>`<li>${a.replace(/</g,"&lt;")}</li>`).join("")}</ul></section>`:"";}
 avisos();
@@ -5428,7 +5507,7 @@ document.addEventListener("keydown",e=>{ if(e.target.tagName==="SELECT"||e.targe
 })();
 (function reloj(){const el=document.getElementById("clk"); const f=()=>{el.textContent=new Date().toLocaleString("es-AR",{day:"2-digit",month:"2-digit",year:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false})+" ART";}; f(); setInterval(f,30000);})();
 // Redibuja cuando termina de cargar la tipografía, para que las etiquetas midan bien
-if(document.fonts&&document.fonts.ready) document.fonts.ready.then(()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();escrituras();hacienda();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();polymarket();probDefault();sfs();});
+if(document.fonts&&document.fonts.ready) document.fonts.ready.then(()=>{render();bandas();alimentos();cclmep();meses12();historicos();personas();reservasGob();canasta();pobreza();mepBrasil();salarios();servicios();patentes();escrituras();hacienda();remuneracion();realBrasil();brasilRes();reeleccion();emae();comercio();oro();bigmac();mora();itcrm();rendimientos();bmaReal();jubilacion();panelesExtra();ventasComercio();monitorSectorial();ahorroDestino();salarioMandatos();energia();relativos();inflacion();polymarket();probDefault();sfs();});
 // Recarga la página cada 10 minutos para tomar la última versión generada
 // Recarga salteando la caché del navegador (agrega ?t=… al link)
 const recargar=()=>location.replace(location.pathname+"?t="+Date.now()+location.hash);
