@@ -1457,8 +1457,8 @@ def hacienda_mag():
     return out
 ESCRITURAS_ARCHIVO = os.path.join(BASE, "escrituras_caba.json")
 ESCRIBANOS_API = "https://www.colegio-escribanos.org.ar/wp-json/wp/v2/posts?categories=382&per_page=3&_fields=date,title,content"
-_MESES_ES = {m: i + 1 for i, m in enumerate("enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre".split())}
-_MESES_ES["setiembre"] = 9
+_MESES_MIN = {m: i + 1 for i, m in enumerate("enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre".split())}
+_MESES_MIN["setiembre"] = 9
 
 
 def escrituras_caba():
@@ -1479,10 +1479,10 @@ def escrituras_caba():
     for p in posts:
         tit = _html.unescape(p["title"]["rendered"]).lower()
         txt = _html.unescape(p["content"]["rendered"])
-        m = re.search(r"(" + "|".join(_MESES_ES) + r")\s*(?:de\s*)?(20\d\d)", tit)
+        m = re.search(r"(" + "|".join(_MESES_MIN) + r")\s*(?:de\s*)?(20\d\d)", tit)
         if not m:
             continue
-        mes, anio = _MESES_ES[m.group(1)], m.group(2)
+        mes, anio = _MESES_MIN[m.group(1)], m.group(2)
         valores = {}
         for u in re.findall(r'href="([^"]+\.xlsx?)"', txt):
             nombre = u.rsplit("/", 1)[-1]
